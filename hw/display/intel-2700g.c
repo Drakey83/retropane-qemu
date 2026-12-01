@@ -1495,11 +1495,24 @@ static uint32_t m3_modulate(uint32_t t, uint32_t c)
     return r;
 }
 
+static uint32_t m3_weigh(uint32_t a)
+{
+    return a == 255 ? 256 : a;
+}
+
 static uint32_t m3_blend(uint32_t tsp, uint32_t src, uint32_t dst)
 {
     uint32_t fs = (tsp >> 29) & 7, fd = (tsp >> 26) & 7, r = 0;
     bool on = tsp & M3_TSP_BLEND;
-    uint32_t sa = on ? src >> 24 : 256, da = on ? dst >> 24 : 256;
+    /*
+     * An alpha of 255 weighs 256 (retropane-os R421, rp-gpubench run P2's
+     * P2c: 0xc08040 at alpha 0xFF over black stores 0xc08040 exactly, not
+     * one step low; at 0x55 and 0xAA it stores value x a >> 8 exactly, so
+     * a + (a >> 7) is ruled out: it gives 0x80 at 0xAA, the X51v 0x7f). The
+     * destination's alpha the same way (assumed: not measured alone).
+     */
+    uint32_t sa = on ? m3_weigh(src >> 24) : 256;
+    uint32_t da = on ? m3_weigh(dst >> 24) : 256;
     int i;
 
     for (i = 0; i < 32; i += 8) {
@@ -3226,7 +3239,8 @@ static const VMStateDescription vmstate_i2700g = {
  * mbx-3d-persp (from rp-v0.33.0): texture coordinates corrected by each
  * corner's 1/w (R289, rp-glesfeat test P); mbx-3d-writeout (from rp-v0.35.0):
  * every 0x650 target layout, its bit 3 dither and 0x644's halving (runs P,
- * P2 and T; R414).
+ * P2 and T; R414); mbx-3d-blend255 (from rp-v0.35.1): an alpha of 255
+ * weighs 256 in the blend (run P2's P2c; R421).
  */
 static bool i2700g_get_mbx_2d(Object *obj, Error **errp)
 {
@@ -3264,6 +3278,8 @@ static void i2700g_class_init(ObjectClass *klass, void *data)
     object_class_property_add_bool(klass, "mbx-3d-persp", i2700g_get_mbx_2d,
                                    NULL);
     object_class_property_add_bool(klass, "mbx-3d-writeout",
+                                   i2700g_get_mbx_2d, NULL);
+    object_class_property_add_bool(klass, "mbx-3d-blend255",
                                    i2700g_get_mbx_2d, NULL);
     device_class_set_props(dc, i2700g_properties);
 }
