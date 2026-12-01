@@ -101,10 +101,12 @@ jobs:
           unzip -q ../retropane-qemu-windows-x86_64.zip
           cd retropane-qemu-windows-x86_64
           # A missing DLL shows a box and waits: the time limit fails it.
-          PATH="$PWD:/c/Windows/System32:/c/Windows" timeout 120 ./qemu-system-arm.exe -M help | grep -q '^x51v '
+          # (MSYS tools by full path: on this PATH Windows has its own
+          # TIMEOUT.EXE.)
+          PATH="$PWD:/c/Windows/System32:/c/Windows" /usr/bin/timeout 120 ./qemu-system-arm.exe -M help | grep -q '^x51v '
           # Every library each packaged file needs is in the folder or
           # Windows' own (a box at start can't be timed out reliably).
-          bad=$(for f in *.exe *.dll; do PATH="$PWD:/c/Windows/System32:/c/Windows" ldd "$f"; done | grep -iv -e '/c/windows' -e "$(cygpath -u "$PWD")" -e 'ntdll' | grep '=>' || true)
+          bad=$(for f in *.exe *.dll; do PATH="$PWD:/c/Windows/System32:/c/Windows" /usr/bin/ldd "$f"; done | grep -iv -e '/c/windows' -e "$(cygpath -u "$PWD")" -e 'ntdll' | grep '=>' || true)
           [ -z "$bad" ] || { echo "libraries from outside the package: $bad"; exit 1; }
           # sdl2-compat opens SDL3.dll by name at run time (ldd can't see it).
           if grep -aq 'SDL3.dll' SDL2.dll; then [ -f SDL3.dll ] || { echo "SDL2.dll is sdl2-compat but SDL3.dll is missing"; exit 1; }; fi
