@@ -56,7 +56,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            git make bison flex diffutils zip
+            git make bison flex diffutils zip unzip
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-glib2
             mingw-w64-ucrt-x86_64-pixman
@@ -83,7 +83,31 @@ jobs:
           cp build/qemu-system-arm.exe "$out/"
           strip "$out/qemu-system-arm.exe"
           ldd build/qemu-system-arm.exe | awk '/ucrt64/ {print $3}' | xargs -r -I{} cp {} "$out/"
+          # MSYS2's SDL2 is sdl2-compat, which opens SDL3.dll at run time:
+          # not a link-time dependency, so ldd never lists it (rp-v0.35.1
+          # shipped without it: "Failed loading SDL3 library" on every PC
+          # start, the emulator stuck behind the box). Copy every library
+          # the copied ones need too, until nothing new comes in.
+          [ -f /ucrt64/bin/SDL3.dll ] && cp /ucrt64/bin/SDL3.dll "$out/"
+          while :; do
+            n=$(ls "$out" | wc -l)
+            for d in "$out"/*.dll; do ldd "$d"; done | awk '/ucrt64/ {print $3}' | sort -u | xargs -r -I{} cp -n {} "$out/"
+            [ "$(ls "$out" | wc -l)" = "$n" ] && break
+          done
           (cd dist && zip -qr ../retropane-qemu-windows-x86_64.zip retropane-qemu-windows-x86_64)
+      - name: Smoke test the package alone (its folder and Windows only on PATH)
+        run: |
+          rm -rf pkgtest && mkdir pkgtest && cd pkgtest
+          unzip -q ../retropane-qemu-windows-x86_64.zip
+          cd retropane-qemu-windows-x86_64
+          # A missing DLL shows a box and waits: the time limit fails it.
+          PATH="$PWD:/c/Windows/System32:/c/Windows" timeout 120 ./qemu-system-arm.exe -M help | grep -q '^x51v '
+          # Every library each packaged file needs is in the folder or
+          # Windows' own (a box at start can't be timed out reliably).
+          bad=$(for f in *.exe *.dll; do PATH="$PWD:/c/Windows/System32:/c/Windows" ldd "$f"; done | grep -iv -e '/c/windows' -e "$(cygpath -u "$PWD")" -e 'ntdll' | grep '=>' || true)
+          [ -z "$bad" ] || { echo "libraries from outside the package: $bad"; exit 1; }
+          # sdl2-compat opens SDL3.dll by name at run time (ldd can't see it).
+          if grep -aq 'SDL3.dll' SDL2.dll; then [ -f SDL3.dll ] || { echo "SDL2.dll is sdl2-compat but SDL3.dll is missing"; exit 1; }; fi
       - uses: actions/upload-artifact@v4
         with:
           name: retropane-qemu-windows-x86_64
