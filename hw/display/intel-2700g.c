@@ -255,6 +255,7 @@ struct Intel2700GState {
      * checks (retropane-os emu-gpubench must fail without each).
      */
     bool rect;                      /* "mbx-3d-rect" */
+    bool rows;                      /* "mbx-3d-rows" */
     bool repoint;                   /* "plane-repoint" */
     bool video_rgb;                 /* "video-rgb" */
 };
@@ -1382,7 +1383,16 @@ static uint32_t m3_texel(Intel2700GState *s, const uint32_t tex[3],
     }
     bu = bu > (int)level ? bu - (int)level : 0;
     bv = bv > (int)level ? bv - (int)level : 0;
-    i = m3_twiddle_rect(x, y, bu, bv);
+    /*
+     * TEX0 bit 0 with TEX1 bit 29: row order at a stride of the width
+     * (retropane-os rp-gpubench GC2CH, GC2CI on the X51v), no levels: a
+     * carousel page read in place (R491).
+     */
+    if (s->rows && (tex[0] & 1) && (tex[1] & (1u << 29))) {
+        i = y << bu | x;
+    } else {
+        i = m3_twiddle_rect(x, y, bu, bv);
+    }
 
     switch (format) {
     case 12:                            /* ARGB8888 (rp-mbx3d version 24) */
@@ -1729,7 +1739,17 @@ static void m3_draw(Intel2700GState *s, const M3Obj *o, M3Tile *t)
                 if (o->tex[2] & (1u << 13)) {
                     tx |= 0xFF000000;
                 }
-                src = m3_modulate(tx, src);
+                /*
+                 * TEX2 bits 31-28 0xD (Dell's display word, GLES's DECAL
+                 * and REPLACE): the texel's colour, the corner's alpha
+                 * (retropane-os rp-gpubench CR1, 2026-12-04); 0x8
+                 * (MODULATE) multiplies both.
+                 */
+                if (s->rows && (o->tex[2] >> 28) == 0xD) {
+                    src = (m3_modulate(tx, src) & 0xFF000000) | (tx & 0x00FFFFFF);
+                } else {
+                    src = m3_modulate(tx, src);
+                }
             }
             if (!m3_compare(o->isp >> 29, src >> 24,
                             (o->isp >> 21) & 0xFF)) {
@@ -3249,6 +3269,7 @@ static bool i2700g_get_mbx_2d(Object *obj, Error **errp)
 
 static Property i2700g_properties[] = {
     DEFINE_PROP_BOOL("mbx-3d-rect", Intel2700GState, rect, true),
+    DEFINE_PROP_BOOL("mbx-3d-rows", Intel2700GState, rows, true),
     DEFINE_PROP_BOOL("plane-repoint", Intel2700GState, repoint, true),
     DEFINE_PROP_BOOL("video-rgb", Intel2700GState, video_rgb, true),
     DEFINE_PROP_END_OF_LIST(),
