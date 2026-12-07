@@ -26,6 +26,13 @@
  *   a driver that writes 0x18 without the backlight bit darkens the screen,
  *   and one that writes 0x16 without bit 1 cuts the CF slot, as on the
  *   device.
+ * - "wifi-power": the ACX100's five power-sequence bits all set (0x02 bit
+ *   6, 0x1C bit 0, 0x16 bit 2, 0x10 bits 13 and 3; retropane-os cpld.md
+ *   "Wi-Fi (ACX100) power-up"). Windows Mobile's measured hand-over has
+ *   bit 6 set and the other four clear: its power-down's state (the
+ *   X51v, 2026-12-07, rp-wifiprobe). The "wifi-on" property starts the
+ *   latches with all five set instead: Windows Mobile handing over with
+ *   its Wi-Fi on (a Claim until a run with the radio on reads it).
  */
 
 #include "qemu/osdep.h"
@@ -53,6 +60,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vCpldState, X51V_CPLD)
 #define BACKLIGHT_EN    0x0004  /* 0x18 */
 #define R_PWR1C         0x1C
 #define CODEC_POWER     0x0002  /* 0x1C: the WM8750's power (measured) */
+#define R_PWR02         0x02
+#define WIFI_02         0x0040  /* the power sequence's five bits */
+#define WIFI_1C         0x0001
+#define WIFI_16         0x0004
+#define WIFI_10         0x2008
 
 /* The latches as Windows Mobile hands over (its shadow table, measured). */
 static const uint16_t cpld_wm_latches[NREGS] = {
@@ -75,7 +87,8 @@ static const uint16_t cpld_status[NREGS] = {
     [0x14 / 2] = 0x0002,
 };
 
-enum { OUT_CF_POWER, OUT_CF_RESET, OUT_BACKLIGHT, OUT_CODEC_POWER, NOUTS };
+enum { OUT_CF_POWER, OUT_CF_RESET, OUT_BACKLIGHT, OUT_CODEC_POWER,
+       OUT_WIFI_POWER, NOUTS };
 
 struct X51vCpldState {
     SysBusDevice parent_obj;
@@ -84,6 +97,7 @@ struct X51vCpldState {
     qemu_irq out[NOUTS];
     uint8_t panel_id;   /* 0 = 3.7" Sharp VGA (default), 2 = 3.7" Samsung VGA */
     bool cf_present;    /* "cf-present" input: a CF card is in (a level) */
+    bool wifi_on;       /* start with the Wi-Fi power bits set */
 };
 
 static void cpld_update_outputs(X51vCpldState *s)
@@ -96,6 +110,11 @@ static void cpld_update_outputs(X51vCpldState *s)
                  !!(s->regs[R_CTL18 / 2] & BACKLIGHT_EN));
     qemu_set_irq(s->out[OUT_CODEC_POWER],
                  !!(s->regs[R_PWR1C / 2] & CODEC_POWER));
+    qemu_set_irq(s->out[OUT_WIFI_POWER],
+                 (s->regs[R_PWR02 / 2] & WIFI_02) &&
+                 (s->regs[R_PWR1C / 2] & WIFI_1C) &&
+                 (s->regs[R_PWR16 / 2] & WIFI_16) &&
+                 (s->regs[R_PWR10 / 2] & WIFI_10) == WIFI_10);
 }
 
 static void cpld_set_cf_present(void *opaque, int n, int level)
@@ -142,6 +161,12 @@ static void cpld_reset(DeviceState *dev)
     X51vCpldState *s = X51V_CPLD(dev);
 
     memcpy(s->regs, cpld_wm_latches, sizeof(s->regs));
+    if (s->wifi_on) {
+        s->regs[R_PWR02 / 2] |= WIFI_02;
+        s->regs[R_PWR1C / 2] |= WIFI_1C;
+        s->regs[R_PWR16 / 2] |= WIFI_16;
+        s->regs[R_PWR10 / 2] |= WIFI_10;
+    }
     cpld_update_outputs(s);
 }
 
@@ -157,10 +182,12 @@ static void cpld_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_out_named(dev, &s->out[OUT_CF_RESET], "cf-reset", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_BACKLIGHT], "backlight", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_CODEC_POWER], "codec-power", 1);
+    qdev_init_gpio_out_named(dev, &s->out[OUT_WIFI_POWER], "wifi-power", 1);
 }
 
 static Property cpld_properties[] = {
     DEFINE_PROP_UINT8("panel-id", X51vCpldState, panel_id, 0),
+    DEFINE_PROP_BOOL("wifi-on", X51vCpldState, wifi_on, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 
