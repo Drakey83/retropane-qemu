@@ -162,6 +162,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(Intel2700GState, INTEL_2700G)
 #define TA_SCENE_END        (1u << 7)       /* 0x85C */
 #define TA_END_WORD         0xF0000000u
 #define TA_MASK_KNOWN       0x5Fu
+/*
+ * A strip's, fan's or list's word with bit 21: its corners leave out the
+ * z word (x, y, 1/w, colour, u, v, ...), the depth taken from 1/w
+ * (retropane-os docs/hw/2700g.md "Bit 21: shown": the X51v's runs 142-145,
+ * Half-Life's frames with it against without, 0 of 307,200 pixels apart;
+ * Dell's D3D driver's D3DMZB_USEW). Modelled as the corner with its z word
+ * made the 1/w word, the depth the device draws.
+ */
+#define TA_PRIM_NO_Z        (1u << 21)
 #define TA_TSP_SECOND_UV    (1u << 16)
 #define TA_TSP_COLOURLESS   (1u << 14)
 #define TA_CLEAR_TSP        0x22206F80u     /* the GLES clear's (0x0226DFF0) */
@@ -193,6 +202,7 @@ typedef struct TAState {
     int field;                      /* its next field (ta_next_field) */
     uint32_t prim;                  /* the primitive being read; 0: none */
     int vwords, vat;                /* words a vertex; of the current one */
+    bool no_z;                      /* the primitive's corners lack z */
     TAVert cur;
     GArray *verts;                  /* the primitive's vertices so far */
     uint32_t cols, rows;
@@ -2014,6 +2024,8 @@ static void m3_tick(Intel2700GState *s)
         s->mbx[MBX_STATUS / 4] |= M3_PM_READY;
     }
     if (m3_passed(s->ta.done_ns)) {
+        { static int n; if (n++ < 20) fprintf(stderr, "TATRACE done
+"); }
         s->ta.done_ns = M3_NONE;
         s->mbx[MBX_STATUS / 4] |= TA_DONE;
     }
@@ -2433,6 +2445,8 @@ static void ta_scene_end(Intel2700GState *s)
     }
     memory_region_set_dirty(&s->vram, 0, INTEL_2700G_VRAM_SIZE);
     ta->on = false;
+    { static int n; if (n++ < 20) fprintf(stderr, "TATRACE end entries=%u now=%" PRId64 "
+", ta->entries, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)); }
     ta->done_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   (640 + ta->entries * 18 / 10000) * SCALE_US;
 }
@@ -2465,6 +2479,8 @@ static void ta_start(Intel2700GState *s)
     }
     memset(ta->head, 0, sizeof(uint32_t) * TA_TILES);
     ta->on = true;
+    { static int n; if (n++ < 20) fprintf(stderr, "TATRACE start %ux%u now=%" PRId64 "
+", ta->cols, ta->rows, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)); }
 }
 
 /* A word into the TA's window. */
@@ -2515,6 +2531,11 @@ static void ta_word(Intel2700GState *s, uint32_t w)
                          ta->prim);
                 return;
             }
+            if (ta->no_z) {
+                /* z from 1/w: the words from 1/w on move up one. */
+                memmove(&ta->cur.w[3], &ta->cur.w[2],
+                        sizeof(uint32_t) * (ta->vwords - 2));
+            }
             g_array_append_val(ta->verts, ta->cur);
             ta->vat = 0;
         }
@@ -2548,7 +2569,7 @@ static void ta_word(Intel2700GState *s, uint32_t w)
     case 0x4: case 0x5: case 0x7: {
         int cls;
 
-        if (w & 0x0FFFFFFF) {
+        if (w & 0x0FFFFFFF & ~TA_PRIM_NO_Z) {
             ta_fault(s, "a primitive word with its low bits set (a polygon"
                      " offset, never measured)", w);
             break;
@@ -2558,7 +2579,12 @@ static void ta_word(Intel2700GState *s, uint32_t w)
         if (cls < 0) {
             break;
         }
-        ta->vwords = cls == 0 ? 3 : 3 + 2 * cls;
+        ta->no_z = w & TA_PRIM_NO_Z;
+        if (ta->no_z && cls == 0) {
+            ta_fault(s, "the clear's corners without z (never measured)", w);
+            break;
+        }
+        ta->vwords = (cls == 0 ? 3 : 3 + 2 * cls) - (ta->no_z ? 1 : 0);
         ta->vat = 0;
         g_array_set_size(ta->verts, 0);
         break;
