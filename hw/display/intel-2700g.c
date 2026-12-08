@@ -1245,11 +1245,14 @@ typedef struct M3Obj {
 } M3Obj;
 
 /*
- * A two-unit object draws only under Dell's full 3D register table
- * (retropane-os 2700g.md "Solved 2026-11-18", Half-Life kit 112, runs
- * 222-225 on the X51v: 0x61C 0x00020007 and 0x648 1, no render hang in
- * ~2,000 frames); under the smaller one rp-glesfeat M used (0x61C
- * 0x00020004, 0x648 0) the 3D core hung on it (M, M2, audit C53).
+ * Dell's full 3D register table (retropane-os 2700g.md "Solved
+ * 2026-11-18", Half-Life kit 112, runs 222-225 on the X51v: 0x61C
+ * 0x00020007 and 0x648 1). Under it a two-unit object draws (run 224,
+ * unit 1's TEX2 bit 27 clear); under the smaller table rp-glesfeat M used
+ * (0x61C 0x00020004, 0x648 0) its objects, unit 1's bit 27 clear in all
+ * three, hung the 3D core (M, M2, audit C53); Half-Life's, bit 27 set,
+ * draw under that smaller table (os-0012, 2026-12-07: 0 render hangs).
+ * Assumed: either one is enough (the words never isolated one by one).
  */
 static bool m3_two_units_draw(Intel2700GState *s)
 {
@@ -1497,12 +1500,23 @@ static uint32_t m3_sample(Intel2700GState *s, const uint32_t tex[3],
                           double u, double v, uint32_t level)
 {
     uint32_t tex0 = tex[0], mu = tex0 >> 30, mv = (tex0 >> 28) & 3, r = 0;
-    int64_t su = (8ll << ((tex0 >> 24) & 15)) >> level;
-    int64_t sv = (8ll << ((tex0 >> 20) & 15)) >> level;
+    uint32_t ku = (tex0 >> 24) & 15, kv = (tex0 >> 20) & 15;
+    int64_t su, sv;
     double tu, tv, fx, fy;
     int64_t x0, y0;
     uint32_t q[4];
     int i;
+
+    /*
+     * A level past the smaller side's 1-texel mip is sampled there (not
+     * measured on the device): a side of 0 divided the host by 0 (a
+     * lightmap page's level from its face's size, 2026-12-07).
+     */
+    if (level > 3 + MIN(ku, kv)) {
+        level = 3 + MIN(ku, kv);
+    }
+    su = (8ll << ku) >> level;
+    sv = (8ll << kv) >> level;
 
     if (!(tex[1] & (1u << 31))) {
         return m3_texel(s, tex, level, m3_address(u, su, mu),
@@ -2000,21 +2014,25 @@ static int64_t m3_render(Intel2700GState *s)
                               t->y / M3_TILE_H);
                 break;
             }
-            if (cls == 3 && !m3_two_units_draw(s)) {
-                /* A two-unit object (rp-glesfeat M, M2): the hang C53. */
-                s->m3_hang_needs_clock = true;
-                g_free(t);
-                return -1;
-            }
             m3_strip(s, params + (p & 0x001FFFFF) * 4, cls == 2, n, &st,
                      cls == 3);
             /*
              * TEX1 bit 30 without 29 hung the core too (version 24); TSP
-             * bits 16 and 19 (the second unit's) only outside Dell's full
-             * table.
+             * bits 16 and 19 (the second unit's) outside a two-unit
+             * object.
+             *
+             * A two-unit object (rp-glesfeat M, M2: the hang C53) draws
+             * under Dell's full table (kit 112 run 224) or with unit 1's
+             * TEX2 bit 27 (kit 112's game word 0x8E086E10 under our own
+             * table: os-0012, 0 render hangs); test M had neither.
              */
-            if (((st.o.tsp & M3_TSP_HANGS) && !(cls == 3 &&
-                                                m3_two_units_draw(s))) ||
+            if (cls == 3 && !m3_two_units_draw(s) &&
+                !(st.o.tex1[2] & (1u << 27))) {
+                s->m3_hang_needs_clock = true;
+                g_free(t);
+                return -1;
+            }
+            if (((st.o.tsp & M3_TSP_HANGS) && cls != 3) ||
                 (st.o.textured && (st.o.tex[1] & 0x60000000) == 0x40000000)) {
                 g_free(t);
                 return -1;              /* as on the device: until a reset */
