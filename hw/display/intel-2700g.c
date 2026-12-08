@@ -1229,6 +1229,7 @@ static void i2700g_ev_tick(void *opaque)
 
 typedef struct M3Vertex {
     double x, y, z, u, v;
+    double u1, v1;                  /* unit 1's (a two-unit object) */
     double rhw;                     /* 1/w: u, v are corrected by it */
     uint32_t argb;
 } M3Vertex;
@@ -1238,8 +1239,22 @@ typedef struct M3Obj {
     uint32_t tsp;
     bool textured;
     uint32_t tex[3];
+    bool two;                       /* a second unit (class 3) */
+    uint32_t tex1[3];               /* unit 1's TEX0-2 */
     M3Vertex v[3];
 } M3Obj;
+
+/*
+ * A two-unit object draws only under Dell's full 3D register table
+ * (retropane-os 2700g.md "Solved 2026-11-18", Half-Life kit 112, runs
+ * 222-225 on the X51v: 0x61C 0x00020007 and 0x648 1, no render hang in
+ * ~2,000 frames); under the smaller one rp-glesfeat M used (0x61C
+ * 0x00020004, 0x648 0) the 3D core hung on it (M, M2, audit C53).
+ */
+static bool m3_two_units_draw(Intel2700GState *s)
+{
+    return s->mbx[0x61C / 4] == 0x00020007 && (s->mbx[0x648 / 4] & 1);
+}
 
 typedef struct M3Tile {
     uint32_t x, y;
@@ -1279,18 +1294,26 @@ typedef struct M3Strip {
 } M3Strip;
 
 static void m3_strip(Intel2700GState *s, uint32_t at, bool textured, int n,
-                     M3Strip *st)
+                     M3Strip *st, bool two)
 {
-    uint32_t h = textured ? 5 : 2;
+    /*
+     * A two-unit object (class 3, as this model's TA writes it): the ISP,
+     * unit 0's TEX0-2, unit 1's, the TSP; each corner's colour, u0, v0,
+     * u1, v1.
+     */
+    uint32_t h = two ? 8 : textured ? 5 : 2, cw = two ? 5 : 3;
     M3Obj *o = &st->o;
     int k;
 
     st->n = n;
+    textured |= two;
     o->textured = textured;
+    o->two = two;
     o->isp = m3_word(s, at);
-    o->tsp = m3_word(s, at + 4 * (textured ? 4 : 1));
+    o->tsp = m3_word(s, at + 4 * (h - 1));
     for (k = 0; k < 3 && textured; k++) {
         o->tex[k] = m3_word(s, at + 4 * (1 + k));
+        o->tex1[k] = two ? m3_word(s, at + 4 * (4 + k)) : 0;
     }
     for (k = 0; k < n; k++) {
         M3Vertex *v = &st->v[k];
@@ -1299,10 +1322,15 @@ static void m3_strip(Intel2700GState *s, uint32_t at, bool textured, int n,
         v->y = m3_float(m3_word(s, at + 4 * (h + 1 + 2 * k)));
         v->z = m3_float(m3_word(s, at + 4 * (h + 2 * n + k)));
         v->rhw = m3_float(m3_word(s, at + 4 * (h + 3 * n + k)));
+        v->u1 = v->v1 = 0;
         if (textured) {
-            v->argb = m3_word(s, at + 4 * (h + 4 * n + 3 * k));
-            v->u = m3_float(m3_word(s, at + 4 * (h + 4 * n + 3 * k + 1)));
-            v->v = m3_float(m3_word(s, at + 4 * (h + 4 * n + 3 * k + 2)));
+            v->argb = m3_word(s, at + 4 * (h + 4 * n + cw * k));
+            v->u = m3_float(m3_word(s, at + 4 * (h + 4 * n + cw * k + 1)));
+            v->v = m3_float(m3_word(s, at + 4 * (h + 4 * n + cw * k + 2)));
+            if (two) {
+                v->u1 = m3_float(m3_word(s, at + 4 * (h + 4 * n + cw * k + 3)));
+                v->v1 = m3_float(m3_word(s, at + 4 * (h + 4 * n + cw * k + 4)));
+            }
         } else {
             v->argb = m3_word(s, at + 4 * (h + 4 * n + k));
             v->u = v->v = 0;
@@ -1760,6 +1788,35 @@ static void m3_draw(Intel2700GState *s, const M3Obj *o, M3Tile *t)
                 } else {
                     src = m3_modulate(tx, src);
                 }
+                if (o->two) {
+                    /*
+                     * Unit 1 (retropane-os 2700g.md, kit 112): its TEX2 bit
+                     * 27 takes the previous unit's colour, multiplied by
+                     * its texel (Dell's MODULATE 0x8E086E10: the world's
+                     * texture times its lightmap matched two passes to 101
+                     * of 307,200 pixels, run 225); without bit 27 its
+                     * texture alone (run 224). Sampled at u1, v1 as unit 0.
+                     */
+                    M3Vertex v1[3];
+                    M3Obj o1 = *o;
+
+                    for (i = 0; i < 3; i++) {
+                        v1[i] = v[i];
+                        v1[i].u = v[i].u1;
+                        v1[i].v = v[i].v1;
+                    }
+                    memcpy(o1.tex, o->tex1, sizeof(o1.tex));
+                    for (i = 0; i < 3; i++) {
+                        o1.v[i] = v1[i];
+                    }
+                    m3_tex_uv(v1, wt, &u, &vv);
+                    tx = m3_sample(s, o1.tex, u, vv,
+                                   m3_mip_level(&o1, x, y, area));
+                    if (o->tex1[2] & (1u << 13)) {
+                        tx |= 0xFF000000;
+                    }
+                    src = (o->tex1[2] & (1u << 27)) ? m3_modulate(tx, src) : tx;
+                }
             }
             if (!m3_compare(o->isp >> 29, src >> 24,
                             (o->isp >> 21) & 0xFF)) {
@@ -1943,15 +2000,21 @@ static int64_t m3_render(Intel2700GState *s)
                               t->y / M3_TILE_H);
                 break;
             }
-            if (cls == 3) {
+            if (cls == 3 && !m3_two_units_draw(s)) {
                 /* A two-unit object (rp-glesfeat M, M2): the hang C53. */
                 s->m3_hang_needs_clock = true;
                 g_free(t);
                 return -1;
             }
-            m3_strip(s, params + (p & 0x001FFFFF) * 4, cls == 2, n, &st);
-            /* TEX1 bit 30 without 29 hung the core too (version 24). */
-            if ((st.o.tsp & M3_TSP_HANGS) ||
+            m3_strip(s, params + (p & 0x001FFFFF) * 4, cls == 2, n, &st,
+                     cls == 3);
+            /*
+             * TEX1 bit 30 without 29 hung the core too (version 24); TSP
+             * bits 16 and 19 (the second unit's) only outside Dell's full
+             * table.
+             */
+            if (((st.o.tsp & M3_TSP_HANGS) && !(cls == 3 &&
+                                                m3_two_units_draw(s))) ||
                 (st.o.textured && (st.o.tex[1] & 0x60000000) == 0x40000000)) {
                 g_free(t);
                 return -1;              /* as on the device: until a reset */
@@ -2024,8 +2087,6 @@ static void m3_tick(Intel2700GState *s)
         s->mbx[MBX_STATUS / 4] |= M3_PM_READY;
     }
     if (m3_passed(s->ta.done_ns)) {
-        { static int n; if (n++ < 20) fprintf(stderr, "TATRACE done
-"); }
         s->ta.done_ns = M3_NONE;
         s->mbx[MBX_STATUS / 4] |= TA_DONE;
     }
@@ -2445,8 +2506,6 @@ static void ta_scene_end(Intel2700GState *s)
     }
     memory_region_set_dirty(&s->vram, 0, INTEL_2700G_VRAM_SIZE);
     ta->on = false;
-    { static int n; if (n++ < 20) fprintf(stderr, "TATRACE end entries=%u now=%" PRId64 "
-", ta->entries, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)); }
     ta->done_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   (640 + ta->entries * 18 / 10000) * SCALE_US;
 }
@@ -2479,8 +2538,6 @@ static void ta_start(Intel2700GState *s)
     }
     memset(ta->head, 0, sizeof(uint32_t) * TA_TILES);
     ta->on = true;
-    { static int n; if (n++ < 20) fprintf(stderr, "TATRACE start %ux%u now=%" PRId64 "
-", ta->cols, ta->rows, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)); }
 }
 
 /* A word into the TA's window. */
