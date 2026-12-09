@@ -60,8 +60,10 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "chardev/char-fe.h"
 #include "hw/pcmcia.h"
 #include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
 #include "qom/object.h"
 #include "hw/misc/x51v-acx100.h"
 
@@ -166,6 +168,15 @@ struct X51vAcx100State {
     uint8_t joined[6];      /* JOIN's network (all zero: none) */
     uint16_t next_aid;      /* the next association ID RetroPane-AP gives */
     QEMUTimer *beacon;      /* RetroPane-AP's beacons */
+    /* The air (property `air`): every frame sent goes out on it, every
+     * frame it brings is received; RetroPane-AP is off while connected.
+     * Records both ways: a 16-bit little-endian length, then that many
+     * bytes. To the host the first byte names what follows: 0 a frame
+     * sent, 1 the channel listened on, 2 a JOIN (the BSSID, the
+     * channel). */
+    CharBackend air;
+    uint8_t air_in[4 + FRAME_MAX];
+    uint32_t air_have;
 };
 
 static uint32_t acx_mem_word(X51vAcx100State *s, uint32_t at)
@@ -395,12 +406,73 @@ static void acx_ap_frame(X51vAcx100State *s, uint8_t fc, const uint8_t *sta)
     acx_ap_deliver(s, f, n);
 }
 
+/* Whether the air is connected (RetroPane-AP then stays quiet). */
+static bool acx_air(X51vAcx100State *s)
+{
+    return qemu_chr_fe_backend_connected(&s->air);
+}
+
+/* One record to the air: `kind`, then `n` bytes. */
+static void acx_air_send(X51vAcx100State *s, uint8_t kind, const uint8_t *b,
+                         uint32_t n)
+{
+    uint8_t head[3] = { (n + 1) & 0xFF, (n + 1) >> 8, kind };
+
+    if (!acx_air(s)) {
+        return;
+    }
+    qemu_chr_fe_write_all(&s->air, head, sizeof(head));
+    qemu_chr_fe_write_all(&s->air, b, n);
+}
+
+static int acx_air_can_receive(void *opaque)
+{
+    X51vAcx100State *s = opaque;
+
+    return sizeof(s->air_in) - s->air_have;
+}
+
+/* Bytes from the air: each whole record a frame received (into the next
+ * descriptor the chip owns, as RetroPane-AP's are); a record longer
+ * than a frame drops the link's bytes and is logged. */
+static void acx_air_receive(void *opaque, const uint8_t *buf, int size)
+{
+    X51vAcx100State *s = opaque;
+
+    while (size > 0) {
+        uint32_t take = MIN((uint32_t)size, sizeof(s->air_in) - s->air_have);
+        uint32_t n;
+
+        memcpy(s->air_in + s->air_have, buf, take);
+        s->air_have += take;
+        buf += take;
+        size -= take;
+        while (s->air_have >= 2) {
+            n = s->air_in[0] | (s->air_in[1] << 8);
+            if (n > FRAME_MAX) {
+                qemu_log_mask(LOG_GUEST_ERROR, "x51v-acx100: the air sent "
+                              "a %u-byte record, dropped\n", n);
+                s->air_have = 0;
+                break;
+            }
+            if (s->air_have < 2 + n) {
+                break;
+            }
+            if (s->rx_channel) {
+                acx_ap_deliver(s, s->air_in + 2, n);
+            }
+            memmove(s->air_in, s->air_in + 2 + n, s->air_have - 2 - n);
+            s->air_have -= 2 + n;
+        }
+    }
+}
+
 static void acx_beacon(void *opaque)
 {
     static const uint8_t all[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     X51vAcx100State *s = opaque;
 
-    if (s->rx_channel != AP_CHANNEL) {
+    if (s->rx_channel != AP_CHANNEL || acx_air(s)) {
         return;
     }
     acx_ap_frame(s, 0x80, all);
@@ -490,14 +562,20 @@ static void acx_transmit(X51vAcx100State *s)
                           "in %u blocks, frame control 0x%02x\n",
                           len, blocks, fc);
         }
-        if (blocks && fc == 0x40 && len >= 24 && acx_elements_whole(frame, len)) {
+        if (blocks) {
+            acx_air_send(s, 0, frame, len);
+        }
+        if (acx_air(s)) {
+            /* the air answers, not RetroPane-AP */
+        } else if (blocks && fc == 0x40 && len >= 24
+                   && acx_elements_whole(frame, len)) {
             for (i = 0; i < 6; i++) {
                 sta[i] = frame[10 + i];
             }
             acx_ap_frame(s, 0x50, sta);
         }
         /* a station's request on RetroPane-AP's channel, once joined */
-        if (blocks && s->rx_channel == AP_CHANNEL
+        if (blocks && !acx_air(s) && s->rx_channel == AP_CHANNEL
             && !memcmp(s->joined, ap_bssid, 6)) {
             acx_ap_answer(s, frame, len);
         }
@@ -600,6 +678,13 @@ static void acx_command(X51vAcx100State *s)
                       "%02x:%02x:%02x:%02x:%02x:%02x on channel %u\n",
                       s->joined[0], s->joined[1], s->joined[2], s->joined[3],
                       s->joined[4], s->joined[5], s->rx_channel);
+        {
+            uint8_t j[7];
+
+            memcpy(j, s->joined, 6);
+            j[6] = s->rx_channel;
+            acx_air_send(s, 2, j, 7);
+        }
         if (s->rx_channel == AP_CHANNEL) {
             timer_mod(s->beacon,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS / 2);
@@ -607,6 +692,7 @@ static void acx_command(X51vAcx100State *s)
     }
     if (code == CMD_ENABLE_RX) {
         s->rx_channel = acx_mem_word(s, at + 4) & 0xFF;
+        acx_air_send(s, 1, &s->rx_channel, 1);
         if (s->rx_channel == AP_CHANNEL) {
             timer_mod(s->beacon,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS / 2);
@@ -763,6 +849,9 @@ static void acx_realize(DeviceState *dev, Error **errp)
 
     s->mem = g_malloc0(ACX_MEM_SIZE);
     s->beacon = timer_new_ns(QEMU_CLOCK_VIRTUAL, acx_beacon, s);
+    s->air_have = 0;
+    qemu_chr_fe_set_handlers(&s->air, acx_air_can_receive, acx_air_receive,
+                             NULL, NULL, s, NULL, true);
     acx_power_on_state(s);
 }
 
@@ -773,6 +862,7 @@ static void acx_reset(DeviceState *dev)
 
 static Property acx_properties[] = {
     DEFINE_PROP_UINT32("direct-below", X51vAcx100State, direct_below, 0x400),
+    DEFINE_PROP_CHR("air", X51vAcx100State, air),
     DEFINE_PROP_END_OF_LIST(),
 };
 
