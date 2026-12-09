@@ -12,8 +12,17 @@
  * - Read BD_ADDR (0x1009): the address 00:52:50:42:54:01.
  * - The answers leave at the pace the UART takes them, a few bytes each
  *   tick of virtual time, never more than it can hold.
+ * - Inquiry (0x0401): Command Status, then three devices in range, each
+ *   an Inquiry Result with RSSI at its moment of virtual time (a keyboard
+ *   at 0.3 s, -45 dBm; a headset at 0.8 s, -62; a phone at 1.5 s, -78),
+ *   then Inquiry Complete when the inquiry's length has passed. Write
+ *   Inquiry Mode (0x0C45) is taken. Inquiry Cancel (0x0402) ends it.
+ * - Remote Name Request (0x0419): Command Status, then 0.1 s later the
+ *   keyboard's and headset's names; the phone doesn't answer its page
+ *   (status 0x04, page timeout, after 0.5 s): every path of a host's
+ *   naming is met.
  * Not modelled: the baud change (the UART model has no line speed), TI's
- * sleep protocol, radio traffic.
+ * sleep protocol, connections.
  *
  * Copyright (c) 2026 RetroPane OS contributors.
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -41,6 +50,30 @@ struct Brf6150Chardev {
     unsigned out_head, out_n;
     QEMUTimer *pace;
     uint32_t commands;
+    /* the inquiry: the next device to answer (0-2), 3 its Complete, 4 none;
+     * the name asked, its device (0-2) or -1 */
+    QEMUTimer *later;
+    int inq_next;
+    int64_t inq_start, inq_end;
+    int name_of;
+};
+
+/* The devices in range: address, class, clock offset, RSSI, when (ms
+ * after the inquiry's start), name ("" never answers its page). */
+static const struct {
+    uint8_t addr[6];
+    uint32_t class;
+    uint16_t clock;
+    int8_t rssi;
+    unsigned at_ms;
+    const char *name;
+} brf_devices[3] = {
+    { { 0x01, 0x4B, 0x42, 0x50, 0x52, 0x02 }, 0x002540, 0x1234, -45, 300,
+      "RetroPane Keyboard" },
+    { { 0x02, 0x48, 0x53, 0x50, 0x52, 0x02 }, 0x200404, 0x0ABC, -62, 800,
+      "RetroPane Headset" },
+    { { 0x03, 0x50, 0x48, 0x50, 0x52, 0x02 }, 0x5A020C, 0x0777, -78, 1500,
+      "" },
 };
 
 static void brf_queue(Brf6150Chardev *s, const uint8_t *b, unsigned n)
@@ -95,6 +128,72 @@ static void brf_complete(Brf6150Chardev *s, uint16_t opcode,
     brf_queue(s, e, 7 + n);
 }
 
+/* Command Status for `opcode`, status 0. */
+static void brf_status(Brf6150Chardev *s, uint16_t opcode)
+{
+    uint8_t e[7] = { 0x04, 0x0F, 4, 0, 1, opcode & 0xFF, opcode >> 8 };
+
+    brf_queue(s, e, sizeof(e));
+}
+
+static void brf_later_at(Brf6150Chardev *s, int64_t ns)
+{
+    timer_mod(s->later, ns);
+}
+
+/* The inquiry's next answer, or a name's. */
+static void brf_later(void *opaque)
+{
+    Brf6150Chardev *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (s->name_of >= 0) {
+        int k = s->name_of;
+        uint8_t e[3 + 1 + 6 + 248];
+
+        memset(e, 0, sizeof(e));
+        e[0] = 0x04;
+        e[1] = 0x07;
+        e[2] = 1 + 6 + 248;
+        e[3] = brf_devices[k].name[0] ? 0x00 : 0x04;
+        memcpy(e + 4, brf_devices[k].addr, 6);
+        memcpy(e + 10, brf_devices[k].name, strlen(brf_devices[k].name));
+        brf_queue(s, e, sizeof(e));
+        s->name_of = -1;
+    }
+    if (s->inq_next < 3 && now >= s->inq_start
+        + (int64_t)brf_devices[s->inq_next].at_ms * 1000000) {
+        int k = s->inq_next++;
+        uint8_t e[3 + 1 + 14];
+
+        e[0] = 0x04;
+        e[1] = 0x22;
+        e[2] = 15;
+        e[3] = 1;
+        memcpy(e + 4, brf_devices[k].addr, 6);
+        e[10] = 1;              /* page scan repetition mode R1 */
+        e[11] = 0;
+        e[12] = brf_devices[k].class & 0xFF;
+        e[13] = (brf_devices[k].class >> 8) & 0xFF;
+        e[14] = brf_devices[k].class >> 16;
+        e[15] = brf_devices[k].clock & 0xFF;
+        e[16] = brf_devices[k].clock >> 8;
+        e[17] = (uint8_t)brf_devices[k].rssi;
+        brf_queue(s, e, sizeof(e));
+    } else if (s->inq_next == 3 && now >= s->inq_end) {
+        uint8_t e[4] = { 0x04, 0x01, 1, 0 };
+
+        brf_queue(s, e, sizeof(e));
+        s->inq_next = 4;
+    }
+    if (s->inq_next < 3) {
+        brf_later_at(s, s->inq_start
+                     + (int64_t)brf_devices[s->inq_next].at_ms * 1000000);
+    } else if (s->inq_next == 3) {
+        brf_later_at(s, s->inq_end);
+    }
+}
+
 static void brf_command(Brf6150Chardev *s)
 {
     static const uint8_t version[] = {
@@ -116,6 +215,35 @@ static void brf_command(Brf6150Chardev *s)
     case 0x1009:
         brf_complete(s, opcode, addr, sizeof(addr));
         break;
+    case 0x0401:                /* Inquiry: LAP, length, responses */
+        brf_status(s, opcode);
+        s->inq_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->inq_end = s->inq_start
+            + (int64_t)(s->cmd[3] >= 4 ? s->cmd[7] : 1) * 1280000000LL;
+        s->inq_next = 0;
+        brf_later_at(s, s->inq_start + brf_devices[0].at_ms * 1000000LL);
+        break;
+    case 0x0402:                /* Inquiry Cancel */
+        s->inq_next = 4;
+        brf_complete(s, opcode, NULL, 0);
+        break;
+    case 0x0419: {              /* Remote Name Request */
+        int k;
+
+        brf_status(s, opcode);
+        s->name_of = -1;
+        for (k = 0; k < 3 && s->cmd[3] >= 6; k++) {
+            if (!memcmp(s->cmd + 4, brf_devices[k].addr, 6)) {
+                s->name_of = k;
+            }
+        }
+        if (s->name_of >= 0) {
+            brf_later_at(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                         + (brf_devices[s->name_of].name[0] ? 100 : 500)
+                         * 1000000LL);
+        }
+        break;
+    }
     default:
         brf_complete(s, opcode, NULL, 0);
         break;
@@ -148,6 +276,9 @@ static void brf_open(Chardev *chr, ChardevBackend *backend,
     Brf6150Chardev *s = CHARDEV_X51V_BRF6150(chr);
 
     s->pace = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_pace, s);
+    s->later = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_later, s);
+    s->inq_next = 4;
+    s->name_of = -1;
     *be_opened = true;
 }
 
@@ -157,6 +288,9 @@ static void brf_finalize(Object *obj)
 
     if (s->pace) {
         timer_free(s->pace);
+    }
+    if (s->later) {
+        timer_free(s->later);
     }
 }
 
