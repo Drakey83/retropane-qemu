@@ -34,7 +34,7 @@
  *   status. Every command is logged (-d unimp).
  * - INTERROGATE of the memory map (information type 8) answers the map
  *   the driver's test model answers (queues 0xB000-0xC000, pool
- *   0xC000-0xF000); CONFIGURE of the queue configuration (type 3) gives
+ *   0xC000-0x14000); CONFIGURE of the queue configuration (type 3) gives
  *   the model the rings' places (retropane-os acx100.md "The rings'
  *   layout", Windows Mobile's FUN_024ef0c4).
  * - The transmit doorbell (0x7C bit 2) finishes each descriptor the chip
@@ -94,11 +94,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 /* The memory map answered (the driver's test model's: code, WEP cache,
  * templates, queues, pool; each start and end). */
 static const uint32_t acx_map[10] = {
-    0, 0xA000, 0xA000, 0xA400, 0xA400, 0xB000, 0xB000, 0xC000, 0xC000, 0xF000,
+    0, 0xA000, 0xA000, 0xA400, 0xA400, 0xB000, 0xB000, 0xC000, 0xC000, 0x14000,
 };
 #define POOL_AT             0xC000u
 #define RX_BUF_SIZE         0x800u
-#define RX_BUFS             6u
+#define RX_BUFS             8u
 
 /* Descriptors (acx100.md "Receive and transmit"). */
 #define TXD_BUF             0x08
