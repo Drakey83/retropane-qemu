@@ -100,6 +100,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 #define IE_BLOCK_SIZE       0x0004
 #define IE_MEMORY_CONFIG    0x0005
 #define CMD_INIT_MEMORY     0x12
+#define CMD_JOIN            0x0B
 #define CHAIN_END           0x02000000u
 #define FRAME_MAX           2346
 #define IE_WEP_OPTIONS      0x0007
@@ -162,6 +163,8 @@ struct X51vAcx100State {
     uint32_t tx_area;       /* the transmit blocks' start (type 5) */
     uint32_t tx_blocks;     /* and their number */
     uint32_t bad_chains;    /* sends whose chain was broken */
+    uint8_t joined[6];      /* JOIN's network (all zero: none) */
+    uint16_t next_aid;      /* the next association ID RetroPane-AP gives */
     QEMUTimer *beacon;      /* RetroPane-AP's beacons */
 };
 
@@ -224,6 +227,8 @@ static void acx_power_on_state(X51vAcx100State *s)
     s->tx_area = 0;
     s->tx_blocks = 0;
     s->bad_chains = 0;
+    memset(s->joined, 0, sizeof(s->joined));
+    s->next_aid = 0;
     s->rx_channel = 0;
     if (s->beacon) {
         timer_del(s->beacon);
@@ -248,12 +253,13 @@ static uint32_t acx_map_word(X51vAcx100State *s, int k)
 
 /* RetroPane-AP's frame `fc` (a probe response or a beacon) to `sta`, into
  * the next receive descriptor the chip owns. */
-static void acx_ap_frame(X51vAcx100State *s, uint8_t fc, const uint8_t *sta)
+static const uint8_t ap_bssid[6] = { 0x02, 0x52, 0x50, 0x00, 0x00, 0x01 };
+
+/* Frame `f` (`n` bytes) from RetroPane-AP into the next receive
+ * descriptor the chip owns, its interrupt raised. */
+static void acx_ap_deliver(X51vAcx100State *s, const uint8_t *f, uint32_t n)
 {
-    static const uint8_t bssid[6] = { 0x02, 0x52, 0x50, 0x00, 0x00, 0x01 };
-    static const char ssid[] = "RetroPane-AP";
-    uint8_t f[96];
-    uint32_t n = 0, d = s->rx_next, buf, i;
+    uint32_t d = s->rx_next, buf, i;
     uint8_t ctl;
 
     if (!d) {
@@ -265,6 +271,90 @@ static void acx_ap_frame(X51vAcx100State *s, uint8_t fc, const uint8_t *sta)
                       "RetroPane-AP's frame dropped\n");
         return;
     }
+    buf = POOL_AT + (s->rx_buf++ % RX_BUFS) * RX_BUF_SIZE;
+    for (i = 0; i < RX_FRAME_AT; i++) {
+        acx_mem_byte_set(s, buf + i, 0);
+    }
+    for (i = 0; i < n; i++) {
+        acx_mem_byte_set(s, buf + RX_FRAME_AT + i, f[i]);
+    }
+    acx_mem_set(s, d + RXD_BUF, buf);
+    acx_mem_half_set(s, d + RXD_LEN, n);
+    acx_mem_byte_set(s, d + RXD_RATE, 110);
+    acx_mem_byte_set(s, d + RXD_STATUS, 1);
+    acx_mem_byte_set(s, d + RXD_SIGNAL, 60);
+    acx_mem_byte_set(s, d + RXD_CTL, 0xC0);
+    s->rx_next = acx_mem_word(s, d);
+    s->received++;
+    s->irq |= IRQ_RX;
+    qemu_log_mask(LOG_UNIMP, "x51v-acx100: RetroPane-AP sent 0x%02x "
+                  "(%u bytes at descriptor 0x%x)\n", f[0], n, d);
+}
+
+/* A management frame's header from RetroPane-AP to `sta`. */
+static uint32_t acx_ap_header(uint8_t *f, uint8_t fc, const uint8_t *sta)
+{
+    f[0] = fc;
+    f[1] = 0;
+    f[2] = f[3] = 0;
+    memcpy(f + 4, sta, 6);
+    memcpy(f + 10, ap_bssid, 6);
+    memcpy(f + 16, ap_bssid, 6);
+    f[22] = f[23] = 0;
+    return 24;
+}
+
+/* RetroPane-AP's answer to a station's authentication (open system:
+ * transaction 2, success) or association request (success, the next
+ * association ID, its rates), when the request is for it and well made;
+ * anything else unanswered, as a real access point leaves it. */
+static void acx_ap_answer(X51vAcx100State *s, const uint8_t *req, uint32_t len)
+{
+    uint8_t f[64];
+    uint32_t n;
+
+    if (len < 24 || memcmp(req + 4, ap_bssid, 6)
+        || memcmp(req + 16, ap_bssid, 6)) {
+        return;
+    }
+    memset(f, 0, sizeof(f));
+    if (req[0] == 0xB0 && len >= 30 && req[24] == 0 && req[25] == 0
+        && req[26] == 1 && req[27] == 0) {
+        n = acx_ap_header(f, 0xB0, req + 10);
+        f[n++] = 0;             /* open system */
+        f[n++] = 0;
+        f[n++] = 2;             /* transaction 2 */
+        f[n++] = 0;
+        f[n++] = 0;             /* success */
+        f[n++] = 0;
+        acx_ap_deliver(s, f, n);
+    } else if (req[0] == 0x00 && len >= 28) {
+        uint16_t aid = ++s->next_aid;
+
+        n = acx_ap_header(f, 0x10, req + 10);
+        f[n++] = 0x01;          /* capability: an access point */
+        f[n++] = 0x00;
+        f[n++] = 0;             /* success */
+        f[n++] = 0;
+        f[n++] = aid & 0xFF;    /* association ID, top two bits set */
+        f[n++] = (aid >> 8) | 0xC0;
+        f[n++] = 1;             /* supported rates: 1, 2, 5.5, 11 */
+        f[n++] = 4;
+        f[n++] = 0x82;
+        f[n++] = 0x84;
+        f[n++] = 0x8B;
+        f[n++] = 0x96;
+        acx_ap_deliver(s, f, n);
+    }
+}
+
+static void acx_ap_frame(X51vAcx100State *s, uint8_t fc, const uint8_t *sta)
+{
+    static const uint8_t *bssid = ap_bssid;
+    static const char ssid[] = "RetroPane-AP";
+    uint8_t f[96];
+    uint32_t n = 0;
+
     memset(f, 0, sizeof(f));
     f[n++] = fc;                /* management: probe response or beacon */
     f[n++] = 0x00;
@@ -294,25 +384,15 @@ static void acx_ap_frame(X51vAcx100State *s, uint8_t fc, const uint8_t *sta)
     f[n++] = 3;                 /* DS parameter set: channel 6 */
     f[n++] = 1;
     f[n++] = 6;
-
-    buf = POOL_AT + (s->rx_buf++ % RX_BUFS) * RX_BUF_SIZE;
-    for (i = 0; i < RX_FRAME_AT; i++) {
-        acx_mem_byte_set(s, buf + i, 0);
+    if (fc == 0x80) {
+        f[n++] = 5;             /* TIM: count 0, DTIM period 1 */
+        f[n++] = 4;
+        f[n++] = 0;
+        f[n++] = 1;
+        f[n++] = 0;
+        f[n++] = 0;
     }
-    for (i = 0; i < n; i++) {
-        acx_mem_byte_set(s, buf + RX_FRAME_AT + i, f[i]);
-    }
-    acx_mem_set(s, d + RXD_BUF, buf);
-    acx_mem_half_set(s, d + RXD_LEN, n);
-    acx_mem_byte_set(s, d + RXD_RATE, 110);
-    acx_mem_byte_set(s, d + RXD_STATUS, 1);
-    acx_mem_byte_set(s, d + RXD_SIGNAL, 60);
-    acx_mem_byte_set(s, d + RXD_CTL, 0xC0);
-    s->rx_next = acx_mem_word(s, d);
-    s->received++;
-    s->irq |= IRQ_RX;
-    qemu_log_mask(LOG_UNIMP, "x51v-acx100: RetroPane-AP sent 0x%02x "
-                  "(%u bytes at descriptor 0x%x)\n", fc, n, d);
+    acx_ap_deliver(s, f, n);
 }
 
 static void acx_beacon(void *opaque)
@@ -416,6 +496,11 @@ static void acx_transmit(X51vAcx100State *s)
             }
             acx_ap_frame(s, 0x50, sta);
         }
+        /* a station's request on RetroPane-AP's channel, once joined */
+        if (blocks && s->rx_channel == AP_CHANNEL
+            && !memcmp(s->joined, ap_bssid, 6)) {
+            acx_ap_answer(s, frame, len);
+        }
         d = acx_mem_word(s, d);
     }
     s->tx_next = d;
@@ -500,6 +585,24 @@ static void acx_command(X51vAcx100State *s)
 
             acx_mem_set(s, here, k + 1 < s->tx_blocks
                         ? ((here + b) >> 5) & 0x7FFFF : CHAIN_END);
+        }
+    }
+    if (code == CMD_JOIN) {
+        /* the network's address, reversed (Windows Mobile's
+         * FUN_024f2e70), and its channel at +14 */
+        int k;
+
+        for (k = 0; k < 6; k++) {
+            s->joined[k] = acx_mem_byte(s, at + 4 + 5 - k);
+        }
+        s->rx_channel = acx_mem_byte(s, at + 4 + 14);
+        qemu_log_mask(LOG_UNIMP, "x51v-acx100: joined "
+                      "%02x:%02x:%02x:%02x:%02x:%02x on channel %u\n",
+                      s->joined[0], s->joined[1], s->joined[2], s->joined[3],
+                      s->joined[4], s->joined[5], s->rx_channel);
+        if (s->rx_channel == AP_CHANNEL) {
+            timer_mod(s->beacon,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS / 2);
         }
     }
     if (code == CMD_ENABLE_RX) {
