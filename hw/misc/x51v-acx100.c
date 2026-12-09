@@ -97,6 +97,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 #define CMD_CONFIGURE       0x02
 #define CMD_ENABLE_RX       0x03
 #define IE_QUEUE_CONFIG     0x0003
+#define IE_BLOCK_SIZE       0x0004
+#define IE_MEMORY_CONFIG    0x0005
+#define CMD_INIT_MEMORY     0x12
+#define CHAIN_END           0x02000000u
+#define FRAME_MAX           2346
 #define IE_WEP_OPTIONS      0x0007
 #define IE_MEMORY_MAP       0x0008
 
@@ -153,6 +158,10 @@ struct X51vAcx100State {
     uint32_t templates;     /* the templates' bytes configured */
     uint32_t queues;        /* the queue configuration's size */
     uint8_t rx_channel;     /* ENABLE_RX's channel (0: off) */
+    uint32_t block;         /* the pool's block size (CONFIGURE type 4) */
+    uint32_t tx_area;       /* the transmit blocks' start (type 5) */
+    uint32_t tx_blocks;     /* and their number */
+    uint32_t bad_chains;    /* sends whose chain was broken */
     QEMUTimer *beacon;      /* RetroPane-AP's beacons */
 };
 
@@ -211,6 +220,10 @@ static void acx_power_on_state(X51vAcx100State *s)
     s->wep_done = false;
     s->templates = 0;
     s->queues = 0;
+    s->block = 0;
+    s->tx_area = 0;
+    s->tx_blocks = 0;
+    s->bad_chains = 0;
     s->rx_channel = 0;
     if (s->beacon) {
         timer_del(s->beacon);
@@ -314,6 +327,54 @@ static void acx_beacon(void *opaque)
     timer_mod(s->beacon, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS);
 }
 
+/* A frame of `len` bytes gathered along its chain from `buf` (each block
+ * its link word, then its bytes; the link the next block's address over
+ * 32, CHAIN_END on the last: Windows Mobile's FUN_024f4edc), every block
+ * inside the transmit area; the blocks used, or 0 for a broken chain (one
+ * ending early, running on past the frame, or leaving the area). */
+static uint32_t acx_gather(X51vAcx100State *s, uint32_t buf, uint32_t len,
+                           uint8_t *out)
+{
+    uint32_t room = (s->block ? s->block : 256) - 4;
+    uint32_t end = s->tx_area + s->tx_blocks * (room + 4);
+    uint32_t got = 0, n = 0, at = buf, w, take, i;
+
+    if (!len || len > FRAME_MAX) {
+        return 0;
+    }
+    for (;;) {
+        if (s->tx_area && (at < s->tx_area || at + room + 4 > end)) {
+            return 0;
+        }
+        n++;
+        take = MIN(len - got, room);
+        for (i = 0; i < take; i++) {
+            out[got + i] = acx_mem_byte(s, at + 4 + i);
+        }
+        got += take;
+        w = acx_mem_word(s, at);
+        if (got == len) {
+            return w == CHAIN_END ? n : 0;
+        }
+        if (w & CHAIN_END) {
+            return 0;
+        }
+        at = (w & 0x7FFFF) << 5;
+    }
+}
+
+/* A management frame's elements, after its 24-byte header, walk to its
+ * exact end (a gathered frame's bytes in order). */
+static bool acx_elements_whole(const uint8_t *f, uint32_t len)
+{
+    uint32_t at = 24;
+
+    while (at + 2 <= len) {
+        at += 2 + f[at + 1];
+    }
+    return at == len;
+}
+
 /* The transmit doorbell: each descriptor the chip owns, along the ring,
  * sent and finished. */
 static void acx_transmit(X51vAcx100State *s)
@@ -322,8 +383,8 @@ static void acx_transmit(X51vAcx100State *s)
 
     for (k = 0; d && k < RING_MAX; k++) {
         uint8_t ctl = acx_mem_byte(s, d + TXD_CTL);
-        uint32_t buf, len;
-        uint8_t fc, sta[6];
+        uint32_t buf, len, blocks;
+        uint8_t fc, sta[6], frame[FRAME_MAX];
         int i;
 
         if ((ctl & 0x80) || (ctl & 0xC0) == 0xC0) {
@@ -331,18 +392,27 @@ static void acx_transmit(X51vAcx100State *s)
         }
         buf = acx_mem_word(s, d + TXD_BUF);
         len = acx_mem_half(s, d + TXD_LEN);
-        fc = acx_mem_byte(s, buf + TX_FRAME_AT);
+        blocks = acx_gather(s, buf, len, frame);
+        fc = frame[0];
         s->sent++;
-        qemu_log_mask(LOG_UNIMP, "x51v-acx100: sent a frame, %u bytes, "
-                      "frame control 0x%02x\n", len, fc);
         acx_mem_byte_set(s, d + TXD_CTL, ctl | 0xC0);
         for (i = 0; i < 4; i++) {
             acx_mem_byte_set(s, d + TXD_RESULT + i, 0);
         }
         s->irq |= IRQ_TX_DONE;
-        if (fc == 0x40 && len >= 24) {
+        if (!blocks) {
+            s->bad_chains++;
+            acx_mem_byte_set(s, d + TXD_RESULT, 0xFF);
+            qemu_log_mask(LOG_UNIMP, "x51v-acx100: a broken chain at 0x%x "
+                          "(%u bytes), nothing sent\n", buf, len);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "x51v-acx100: sent a frame, %u bytes "
+                          "in %u blocks, frame control 0x%02x\n",
+                          len, blocks, fc);
+        }
+        if (blocks && fc == 0x40 && len >= 24 && acx_elements_whole(frame, len)) {
             for (i = 0; i < 6; i++) {
-                sta[i] = acx_mem_byte(s, buf + TX_FRAME_AT + 10 + i);
+                sta[i] = frame[10 + i];
             }
             acx_ap_frame(s, 0x50, sta);
         }
@@ -407,6 +477,30 @@ static void acx_command(X51vAcx100State *s)
     if ((code >= 0x13 && code <= 0x16) || code == 0x0A) {
         /* a template: its 16-bit size first, rounded to words */
         s->templates += ((acx_mem_word(s, at + 4) & 0xFFFF) + 2 + 3) & ~3u;
+    }
+    if (code == CMD_CONFIGURE
+        && (acx_mem_word(s, at + 4) & 0xFFFF) == IE_BLOCK_SIZE) {
+        s->block = acx_mem_word(s, at + 8) & 0xFFFF;
+    }
+    if (code == CMD_CONFIGURE
+        && (acx_mem_word(s, at + 4) & 0xFFFF) == IE_MEMORY_CONFIG) {
+        /* two zero words, the pool's start, the transmit area's start,
+         * then 16-bit receive and transmit block counts */
+        s->tx_area = acx_mem_word(s, at + 20);
+        s->tx_blocks = acx_mem_word(s, at + 24) >> 16;
+    }
+    if (code == CMD_INIT_MEMORY && s->tx_area && s->tx_blocks) {
+        /* Assumed (Windows Mobile keeps only a head, tail and count,
+         * FUN_024f51d0, so the firmware links the area): each block's
+         * word the next's address over 32, the last CHAIN_END. */
+        uint32_t b = s->block ? s->block : 256, k;
+
+        for (k = 0; k < s->tx_blocks; k++) {
+            uint32_t here = s->tx_area + k * b;
+
+            acx_mem_set(s, here, k + 1 < s->tx_blocks
+                        ? ((here + b) >> 5) & 0x7FFFF : CHAIN_END);
+        }
     }
     if (code == CMD_ENABLE_RX) {
         s->rx_channel = acx_mem_word(s, at + 4) & 0xFF;
