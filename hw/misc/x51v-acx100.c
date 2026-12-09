@@ -32,6 +32,18 @@
  *   (0x7C bit 0) runs the command there: status 1 (done) in the high half
  *   of the mailbox's first word and "command done" (0x200) in the IRQ
  *   status. Every command is logged (-d unimp).
+ * - INTERROGATE of the memory map (information type 8) answers the map
+ *   the driver's test model answers (queues 0xB000-0xC000, pool
+ *   0xC000-0xF000); CONFIGURE of the queue configuration (type 3) gives
+ *   the model the rings' places (retropane-os acx100.md "The rings'
+ *   layout", Windows Mobile's FUN_024ef0c4).
+ * - The transmit doorbell (0x7C bit 2) finishes each descriptor the chip
+ *   owns along the ring (control 0x80 clear): control 0xC0 set, results
+ *   zero, "transmit done" (0x2). A probe request among them is answered by
+ *   a modelled access point, "RetroPane-AP" (open, channel 6, 1-11 Mbit/s):
+ *   its probe response written into the next receive descriptor the chip
+ *   owns, a buffer from the pool, control 0xC0, and "receive" (0x8) raised.
+ *   So a scan is a frame sent and one received end to end.
  * - Other registers hold what was written.
  *
  * Unpowered (the board's power bits and reset line: x51v.c) the socket
@@ -66,8 +78,42 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 #define R_ID                0x900
 
 #define AUTO_INCREMENT      0x10000u
+#define IRQ_TX_DONE         0x0002u
+#define IRQ_RX              0x0008u
 #define IRQ_CMD_DONE        0x0200u
 #define IRQ_FW_READY        0x4000u
+
+#define BELL_COMMAND        0x1u
+#define BELL_TX             0x4u
+
+#define CMD_INTERROGATE     0x01
+#define CMD_CONFIGURE       0x02
+#define IE_QUEUE_CONFIG     0x0003
+#define IE_MEMORY_MAP       0x0008
+
+/* The memory map answered (the driver's test model's: code, WEP cache,
+ * templates, queues, pool; each start and end). */
+static const uint32_t acx_map[10] = {
+    0, 0xA000, 0xA000, 0xA400, 0xA400, 0xB000, 0xB000, 0xC000, 0xC000, 0xF000,
+};
+#define POOL_AT             0xC000u
+#define RX_BUF_SIZE         0x800u
+#define RX_BUFS             6u
+
+/* Descriptors (acx100.md "Receive and transmit"). */
+#define TXD_BUF             0x08
+#define TXD_LEN             0x10
+#define TXD_CTL             0x24
+#define TXD_RESULT          0x26
+#define TX_FRAME_AT         4
+#define RXD_BUF             0x08
+#define RXD_LEN             0x10
+#define RXD_CTL             0x28
+#define RXD_RATE            0x29
+#define RXD_STATUS          0x2A
+#define RXD_SIGNAL          0x2E
+#define RX_FRAME_AT         16
+#define RING_MAX            256
 
 /* Where the model puts its mailboxes in chip memory (the firmware's
  * choice on the chip; read back by the driver, never assumed). */
@@ -86,6 +132,11 @@ struct X51vAcx100State {
     uint32_t read_latch;    /* a register read at its low half */
     uint32_t write_low;     /* a write's low half, until its high half */
     uint32_t commands;      /* doorbells rung since power-up */
+    uint32_t tx_next;       /* the next transmit descriptor (0: none) */
+    uint32_t rx_next;       /* the next receive descriptor (0: none) */
+    uint32_t rx_buf;        /* the next pool buffer handed out */
+    uint32_t sent;          /* frames sent since power-up */
+    uint32_t received;      /* frames given to the host */
 };
 
 static uint32_t acx_mem_word(X51vAcx100State *s, uint32_t at)
@@ -96,6 +147,27 @@ static uint32_t acx_mem_word(X51vAcx100State *s, uint32_t at)
 static void acx_mem_set(X51vAcx100State *s, uint32_t at, uint32_t v)
 {
     stl_le_p(s->mem + (at & (ACX_MEM_SIZE - 4)), v);
+}
+
+static uint8_t acx_mem_byte(X51vAcx100State *s, uint32_t at)
+{
+    return s->mem[at & (ACX_MEM_SIZE - 1)];
+}
+
+static void acx_mem_byte_set(X51vAcx100State *s, uint32_t at, uint8_t v)
+{
+    s->mem[at & (ACX_MEM_SIZE - 1)] = v;
+}
+
+static uint16_t acx_mem_half(X51vAcx100State *s, uint32_t at)
+{
+    return acx_mem_byte(s, at) | acx_mem_byte(s, at + 1) << 8;
+}
+
+static void acx_mem_half_set(X51vAcx100State *s, uint32_t at, uint16_t v)
+{
+    acx_mem_byte_set(s, at, v & 0xFF);
+    acx_mem_byte_set(s, at + 1, v >> 8);
 }
 
 static void acx_power_on_state(X51vAcx100State *s)
@@ -111,6 +183,117 @@ static void acx_power_on_state(X51vAcx100State *s)
     s->read_latch = 0;
     s->write_low = 0;
     s->commands = 0;
+    s->tx_next = 0;
+    s->rx_next = 0;
+    s->rx_buf = 0;
+    s->sent = 0;
+    s->received = 0;
+}
+
+/* The access point's probe response to the probe request from `sta`
+ * (its address), into the next receive descriptor the chip owns. */
+static void acx_answer_probe(X51vAcx100State *s, const uint8_t *sta)
+{
+    static const uint8_t bssid[6] = { 0x02, 0x52, 0x50, 0x00, 0x00, 0x01 };
+    static const char ssid[] = "RetroPane-AP";
+    uint8_t f[96];
+    uint32_t n = 0, d = s->rx_next, buf, i;
+    uint8_t ctl;
+
+    if (!d) {
+        return;
+    }
+    ctl = acx_mem_byte(s, d + RXD_CTL);
+    if ((ctl & 0xC0) == 0xC0) {
+        qemu_log_mask(LOG_UNIMP, "x51v-acx100: no receive descriptor free, "
+                      "the probe response dropped\n");
+        return;
+    }
+    memset(f, 0, sizeof(f));
+    f[n++] = 0x50;              /* management, probe response */
+    f[n++] = 0x00;
+    n += 2;                     /* duration */
+    memcpy(f + n, sta, 6);
+    n += 6;
+    memcpy(f + n, bssid, 6);
+    n += 6;
+    memcpy(f + n, bssid, 6);
+    n += 6;
+    n += 2;                     /* sequence */
+    n += 8;                     /* timestamp */
+    f[n++] = 100;               /* beacon interval: 100 TU */
+    f[n++] = 0;
+    f[n++] = 0x01;              /* capability: an access point, open */
+    f[n++] = 0x00;
+    f[n++] = 0;                 /* SSID */
+    f[n++] = sizeof(ssid) - 1;
+    memcpy(f + n, ssid, sizeof(ssid) - 1);
+    n += sizeof(ssid) - 1;
+    f[n++] = 1;                 /* supported rates: 1, 2, 5.5, 11 */
+    f[n++] = 4;
+    f[n++] = 0x82;
+    f[n++] = 0x84;
+    f[n++] = 0x8B;
+    f[n++] = 0x96;
+    f[n++] = 3;                 /* DS parameter set: channel 6 */
+    f[n++] = 1;
+    f[n++] = 6;
+
+    buf = POOL_AT + (s->rx_buf++ % RX_BUFS) * RX_BUF_SIZE;
+    for (i = 0; i < RX_FRAME_AT; i++) {
+        acx_mem_byte_set(s, buf + i, 0);
+    }
+    for (i = 0; i < n; i++) {
+        acx_mem_byte_set(s, buf + RX_FRAME_AT + i, f[i]);
+    }
+    acx_mem_set(s, d + RXD_BUF, buf);
+    acx_mem_half_set(s, d + RXD_LEN, n);
+    acx_mem_byte_set(s, d + RXD_RATE, 110);
+    acx_mem_byte_set(s, d + RXD_STATUS, 1);
+    acx_mem_byte_set(s, d + RXD_SIGNAL, 60);
+    acx_mem_byte_set(s, d + RXD_CTL, 0xC0);
+    s->rx_next = acx_mem_word(s, d);
+    s->received++;
+    s->irq |= IRQ_RX;
+    qemu_log_mask(LOG_UNIMP, "x51v-acx100: RetroPane-AP answered a probe "
+                  "(%u bytes at descriptor 0x%x)\n", n, d);
+}
+
+/* The transmit doorbell: each descriptor the chip owns, along the ring,
+ * sent and finished. */
+static void acx_transmit(X51vAcx100State *s)
+{
+    uint32_t d = s->tx_next, k;
+
+    for (k = 0; d && k < RING_MAX; k++) {
+        uint8_t ctl = acx_mem_byte(s, d + TXD_CTL);
+        uint32_t buf, len;
+        uint8_t fc, sta[6];
+        int i;
+
+        if ((ctl & 0x80) || (ctl & 0xC0) == 0xC0) {
+            break;              /* the host's, or finished already */
+        }
+        buf = acx_mem_word(s, d + TXD_BUF);
+        len = acx_mem_half(s, d + TXD_LEN);
+        fc = acx_mem_byte(s, buf + TX_FRAME_AT);
+        s->sent++;
+        qemu_log_mask(LOG_UNIMP, "x51v-acx100: sent a frame, %u bytes, "
+                      "frame control 0x%02x\n", len, fc);
+        acx_mem_byte_set(s, d + TXD_CTL, ctl | 0xC0);
+        for (i = 0; i < 4; i++) {
+            acx_mem_byte_set(s, d + TXD_RESULT + i, 0);
+        }
+        s->irq |= IRQ_TX_DONE;
+        if (fc == 0x40 && len >= 24) {
+            for (i = 0; i < 6; i++) {
+                sta[i] = acx_mem_byte(s, buf + TX_FRAME_AT + 10 + i);
+            }
+            acx_answer_probe(s, sta);
+        }
+        d = acx_mem_word(s, d);
+    }
+    s->tx_next = d;
 }
 
 static uint32_t acx_reg_read(X51vAcx100State *s, uint32_t r)
@@ -145,6 +328,24 @@ static void acx_command(X51vAcx100State *s)
     qemu_log_mask(LOG_UNIMP, "x51v-acx100: command 0x%02x (%u), "
                   "parameters 0x%08x 0x%08x\n", code, s->commands,
                   acx_mem_word(s, at + 4), acx_mem_word(s, at + 8));
+    if (code == CMD_INTERROGATE
+        && (acx_mem_word(s, at + 4) & 0xFFFF) == IE_MEMORY_MAP) {
+        int k;
+
+        for (k = 0; k < 10; k++) {
+            acx_mem_set(s, at + 8 + 4 * k, acx_map[k]);
+        }
+    }
+    if (code == CMD_CONFIGURE
+        && (acx_mem_word(s, at + 4) & 0xFFFF) == IE_QUEUE_CONFIG) {
+        /* type/len at +4, the area's size +8, the receive queue +12,
+         * options and count +16, the ends +20 and +24, the transmit
+         * queue +28 */
+        s->rx_next = acx_mem_word(s, at + 12);
+        s->tx_next = acx_mem_word(s, at + 28);
+        qemu_log_mask(LOG_UNIMP, "x51v-acx100: the queues: receive at 0x%x, "
+                      "transmit at 0x%x\n", s->rx_next, s->tx_next);
+    }
     acx_mem_set(s, at, code | 1u << 16);
     s->irq |= IRQ_CMD_DONE;
 }
@@ -173,8 +374,11 @@ static void acx_reg_write(X51vAcx100State *s, uint32_t r, uint32_t v)
         }
         break;
     case R_INT_TRIGGER:
-        if (v & 1) {
+        if (v & BELL_COMMAND) {
             acx_command(s);
+        }
+        if (v & BELL_TX) {
+            acx_transmit(s);
         }
         return;     /* the doorbell is a pulse */
     default:
