@@ -32,11 +32,17 @@
  *   (0x7C bit 0) runs the command there: status 1 (done) in the high half
  *   of the mailbox's first word and "command done" (0x200) in the IRQ
  *   status. Every command is logged (-d unimp).
- * - INTERROGATE of the memory map (information type 8) answers the map
- *   the driver's test model answers (queues 0xB000-0xC000, pool
- *   0xC000-0x14000); CONFIGURE of the queue configuration (type 3) gives
- *   the model the rings' places (retropane-os acx100.md "The rings'
- *   layout", Windows Mobile's FUN_024ef0c4).
+ * - The memory map (information type 8) as Windows Mobile's bring-up
+ *   finds it (FUN_024efca4, retropane-os acx100.md "The bring-up"): the
+ *   firmware sets the code's end (0xA000) and the pool's end (0x14000);
+ *   the host writes each area's start by CONFIGURE of the map, and the
+ *   firmware answers each area's end once it is configured: the WEP
+ *   cache's (1 KiB after WEP options, type 7), the templates' (their
+ *   sizes, commands 0x13-0x16 and 0x0A), the queues' (the queue
+ *   configuration's size, type 3, which also gives the rings' places).
+ * - ENABLE_RX on channel 6 starts RetroPane-AP's beacons, one every 100
+ *   TU (102.4 ms of virtual time) into the receive ring: a passive scan
+ *   hears it.
  * - The transmit doorbell (0x7C bit 2) finishes each descriptor the chip
  *   owns along the ring (control 0x80 clear): control 0xC0 set, results
  *   zero, "transmit done" (0x2). A probe request among them is answered by
@@ -53,6 +59,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "hw/pcmcia.h"
 #include "hw/qdev-properties.h"
 #include "qom/object.h"
@@ -88,14 +95,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 
 #define CMD_INTERROGATE     0x01
 #define CMD_CONFIGURE       0x02
+#define CMD_ENABLE_RX       0x03
 #define IE_QUEUE_CONFIG     0x0003
+#define IE_WEP_OPTIONS      0x0007
 #define IE_MEMORY_MAP       0x0008
 
-/* The memory map answered (the driver's test model's: code, WEP cache,
- * templates, queues, pool; each start and end). */
-static const uint32_t acx_map[10] = {
-    0, 0xA000, 0xA000, 0xA400, 0xA400, 0xB000, 0xB000, 0xC000, 0xC000, 0x14000,
-};
+/* The memory map's words: code, WEP cache, templates, queues, pool; each
+ * start and end. The firmware's own: the code's end and the pool's end. */
+#define MAP_CODE_END        0xA000u
+#define MAP_POOL_END        0x14000u
+#define WEP_CACHE           0x400u
+#define AP_CHANNEL          6
+#define BEACON_NS           102400000LL
 #define POOL_AT             0xC000u
 #define RX_BUF_SIZE         0x800u
 #define RX_BUFS             8u
@@ -137,6 +148,12 @@ struct X51vAcx100State {
     uint32_t rx_buf;        /* the next pool buffer handed out */
     uint32_t sent;          /* frames sent since power-up */
     uint32_t received;      /* frames given to the host */
+    uint32_t map[10];       /* the memory map as the host wrote it */
+    bool wep_done;          /* WEP options configured */
+    uint32_t templates;     /* the templates' bytes configured */
+    uint32_t queues;        /* the queue configuration's size */
+    uint8_t rx_channel;     /* ENABLE_RX's channel (0: off) */
+    QEMUTimer *beacon;      /* RetroPane-AP's beacons */
 };
 
 static uint32_t acx_mem_word(X51vAcx100State *s, uint32_t at)
@@ -188,11 +205,37 @@ static void acx_power_on_state(X51vAcx100State *s)
     s->rx_buf = 0;
     s->sent = 0;
     s->received = 0;
+    memset(s->map, 0, sizeof(s->map));
+    s->map[1] = MAP_CODE_END;
+    s->map[9] = MAP_POOL_END;
+    s->wep_done = false;
+    s->templates = 0;
+    s->queues = 0;
+    s->rx_channel = 0;
+    if (s->beacon) {
+        timer_del(s->beacon);
+    }
 }
 
-/* The access point's probe response to the probe request from `sta`
- * (its address), into the next receive descriptor the chip owns. */
-static void acx_answer_probe(X51vAcx100State *s, const uint8_t *sta)
+/* The map as the firmware answers it: the host's starts, each end once
+ * its area is configured. */
+static uint32_t acx_map_word(X51vAcx100State *s, int k)
+{
+    switch (k) {
+    case 3:
+        return s->wep_done && s->map[2] ? s->map[2] + WEP_CACHE : 0;
+    case 5:
+        return s->templates && s->map[4] ? s->map[4] + s->templates : 0;
+    case 7:
+        return s->queues && s->map[6] ? s->map[6] + s->queues : 0;
+    default:
+        return s->map[k];
+    }
+}
+
+/* RetroPane-AP's frame `fc` (a probe response or a beacon) to `sta`, into
+ * the next receive descriptor the chip owns. */
+static void acx_ap_frame(X51vAcx100State *s, uint8_t fc, const uint8_t *sta)
 {
     static const uint8_t bssid[6] = { 0x02, 0x52, 0x50, 0x00, 0x00, 0x01 };
     static const char ssid[] = "RetroPane-AP";
@@ -206,11 +249,11 @@ static void acx_answer_probe(X51vAcx100State *s, const uint8_t *sta)
     ctl = acx_mem_byte(s, d + RXD_CTL);
     if ((ctl & 0xC0) == 0xC0) {
         qemu_log_mask(LOG_UNIMP, "x51v-acx100: no receive descriptor free, "
-                      "the probe response dropped\n");
+                      "RetroPane-AP's frame dropped\n");
         return;
     }
     memset(f, 0, sizeof(f));
-    f[n++] = 0x50;              /* management, probe response */
+    f[n++] = fc;                /* management: probe response or beacon */
     f[n++] = 0x00;
     n += 2;                     /* duration */
     memcpy(f + n, sta, 6);
@@ -255,8 +298,20 @@ static void acx_answer_probe(X51vAcx100State *s, const uint8_t *sta)
     s->rx_next = acx_mem_word(s, d);
     s->received++;
     s->irq |= IRQ_RX;
-    qemu_log_mask(LOG_UNIMP, "x51v-acx100: RetroPane-AP answered a probe "
-                  "(%u bytes at descriptor 0x%x)\n", n, d);
+    qemu_log_mask(LOG_UNIMP, "x51v-acx100: RetroPane-AP sent 0x%02x "
+                  "(%u bytes at descriptor 0x%x)\n", fc, n, d);
+}
+
+static void acx_beacon(void *opaque)
+{
+    static const uint8_t all[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    X51vAcx100State *s = opaque;
+
+    if (s->rx_channel != AP_CHANNEL) {
+        return;
+    }
+    acx_ap_frame(s, 0x80, all);
+    timer_mod(s->beacon, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS);
 }
 
 /* The transmit doorbell: each descriptor the chip owns, along the ring,
@@ -289,7 +344,7 @@ static void acx_transmit(X51vAcx100State *s)
             for (i = 0; i < 6; i++) {
                 sta[i] = acx_mem_byte(s, buf + TX_FRAME_AT + 10 + i);
             }
-            acx_answer_probe(s, sta);
+            acx_ap_frame(s, 0x50, sta);
         }
         d = acx_mem_word(s, d);
     }
@@ -333,7 +388,31 @@ static void acx_command(X51vAcx100State *s)
         int k;
 
         for (k = 0; k < 10; k++) {
-            acx_mem_set(s, at + 8 + 4 * k, acx_map[k]);
+            acx_mem_set(s, at + 8 + 4 * k, acx_map_word(s, k));
+        }
+    }
+    if (code == CMD_CONFIGURE
+        && (acx_mem_word(s, at + 4) & 0xFFFF) == IE_MEMORY_MAP) {
+        /* the host's starts; the ends and the firmware's words kept */
+        int k;
+
+        for (k = 2; k <= 8; k += 2) {
+            s->map[k] = acx_mem_word(s, at + 8 + 4 * k);
+        }
+    }
+    if (code == CMD_CONFIGURE
+        && (acx_mem_word(s, at + 4) & 0xFFFF) == IE_WEP_OPTIONS) {
+        s->wep_done = true;
+    }
+    if ((code >= 0x13 && code <= 0x16) || code == 0x0A) {
+        /* a template: its 16-bit size first, rounded to words */
+        s->templates += ((acx_mem_word(s, at + 4) & 0xFFFF) + 2 + 3) & ~3u;
+    }
+    if (code == CMD_ENABLE_RX) {
+        s->rx_channel = acx_mem_word(s, at + 4) & 0xFF;
+        if (s->rx_channel == AP_CHANNEL) {
+            timer_mod(s->beacon,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS / 2);
         }
     }
     if (code == CMD_CONFIGURE
@@ -341,6 +420,7 @@ static void acx_command(X51vAcx100State *s)
         /* type/len at +4, the area's size +8, the receive queue +12,
          * options and count +16, the ends +20 and +24, the transmit
          * queue +28 */
+        s->queues = acx_mem_word(s, at + 8);
         s->rx_next = acx_mem_word(s, at + 12);
         s->tx_next = acx_mem_word(s, at + 28);
         qemu_log_mask(LOG_UNIMP, "x51v-acx100: the queues: receive at 0x%x, "
@@ -485,6 +565,7 @@ static void acx_realize(DeviceState *dev, Error **errp)
     X51vAcx100State *s = X51V_ACX100(dev);
 
     s->mem = g_malloc0(ACX_MEM_SIZE);
+    s->beacon = timer_new_ns(QEMU_CLOCK_VIRTUAL, acx_beacon, s);
     acx_power_on_state(s);
 }
 
