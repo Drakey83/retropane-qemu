@@ -1727,8 +1727,30 @@ static void m3_draw(Intel2700GState *s, const M3Obj *o, M3Tile *t)
         return;
     }
     sg = area > 0 ? 1 : -1;
-    for (py = 0; py < M3_TILE_H; py++) {
-        for (px = 0; px < M3_TILE_W; px++) {
+    /*
+     * Only the pixels inside the triangle's bounds and one more are tested
+     * (retropane-os R620/R622): a pixel outside them fails the inside test
+     * anyway (the triangle is the hull of its corners, and the edge sums in
+     * doubles are exact to far below a pixel), and a pixel that fails it
+     * changes nothing. A corner that isn't a finite number keeps the whole
+     * tile. The same picture, about a quarter less of the model's time
+     * (retropane-os's PC player, every frame of a 1,911-frame demo hashed
+     * the same either way).
+     */
+    int px0 = 0, px1 = M3_TILE_W, py0 = 0, py1 = M3_TILE_H;
+    if (isfinite(v[0].x) && isfinite(v[1].x) && isfinite(v[2].x) &&
+        isfinite(v[0].y) && isfinite(v[1].y) && isfinite(v[2].y)) {
+        double lx = fmin(fmin(v[0].x, v[1].x), v[2].x) - t->x - 1.5;
+        double hx = fmax(fmax(v[0].x, v[1].x), v[2].x) - t->x + 1.0;
+        double ly = fmin(fmin(v[0].y, v[1].y), v[2].y) - t->y - 1.5;
+        double hy = fmax(fmax(v[0].y, v[1].y), v[2].y) - t->y + 1.0;
+        px0 = lx <= 0 ? 0 : lx >= M3_TILE_W ? M3_TILE_W : (int)lx;
+        px1 = hx <= 0 ? 0 : hx >= M3_TILE_W ? M3_TILE_W : (int)ceil(hx);
+        py0 = ly <= 0 ? 0 : ly >= M3_TILE_H ? M3_TILE_H : (int)ly;
+        py1 = hy <= 0 ? 0 : hy >= M3_TILE_H ? M3_TILE_H : (int)ceil(hy);
+    }
+    for (py = py0; py < py1; py++) {
+        for (px = px0; px < px1; px++) {
             double x = t->x + px + 0.5, y = t->y + py + 0.5, w[3], z;
             bool inside = true;
             int k = py * M3_TILE_W + px;
