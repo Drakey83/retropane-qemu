@@ -98,6 +98,7 @@ struct X51vCpldState {
     uint8_t panel_id;   /* 0 = 3.7" Sharp VGA (default), 2 = 3.7" Samsung VGA */
     bool cf_present;    /* "cf-present" input: a CF card is in (a level) */
     bool wifi_on;       /* start with the Wi-Fi power bits set */
+    bool bt_on;         /* start with Bluetooth powered and out of reset */
 };
 
 static void cpld_update_outputs(X51vCpldState *s)
@@ -167,6 +168,14 @@ static void cpld_reset(DeviceState *dev)
         s->regs[R_PWR16 / 2] |= WIFI_16;
         s->regs[R_PWR10 / 2] |= WIFI_10;
     }
+    if (s->bt_on) {
+        /* Dell's BTuartDMA.dll power-up (retropane-os bluetooth.md):
+         * 0x16 bit 3 and 0x10 bit 2 the radio's power, 0x18 bit 0 its
+         * reset line released */
+        s->regs[R_PWR16 / 2] |= 0x0008;
+        s->regs[R_PWR10 / 2] |= 0x0004;
+        s->regs[R_CTL18 / 2] |= 0x0001;
+    }
     cpld_update_outputs(s);
 }
 
@@ -188,6 +197,7 @@ static void cpld_realize(DeviceState *dev, Error **errp)
 static Property cpld_properties[] = {
     DEFINE_PROP_UINT8("panel-id", X51vCpldState, panel_id, 0),
     DEFINE_PROP_BOOL("wifi-on", X51vCpldState, wifi_on, false),
+    DEFINE_PROP_BOOL("bt-on", X51vCpldState, bt_on, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 
