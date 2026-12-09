@@ -21,8 +21,16 @@
  *   keyboard's and headset's names; the phone doesn't answer its page
  *   (status 0x04, page timeout, after 0.5 s): every path of a host's
  *   naming is met.
- * Not modelled: the baud change (the UART model has no line speed), TI's
- * sleep protocol, connections.
+ * - TI's sleep protocol (HCILL, read from Dell's BTHCI.dll): once the
+ *   radio's address has been read (the set-up done), 200 ms of virtual
+ *   time with nothing said either way and no inquiry or name under way,
+ *   the radio sends 0x30 (going to sleep) and sleeps when the host
+ *   answers 0x31. Asleep, it answers the host's 0x32 with 0x33 and wakes;
+ *   any other byte sent to it asleep is lost (counted), as a sleeping
+ *   chip's UART would lose it.
+ * Not modelled: the baud change (the UART model has no line speed),
+ * connections. Assumed: what turns sleep on (the ROM or a vendor
+ * command; here the address read), the 200 ms.
  *
  * Copyright (c) 2026 RetroPane OS contributors.
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -53,6 +61,11 @@ struct Brf6150Chardev {
     /* the inquiry: the next device to answer (0-2), 3 its Complete, 4 none;
      * the name asked, its device (0-2) or -1 */
     QEMUTimer *later;
+    /* HCILL: on once set up; going to sleep (0x30 sent), asleep; the
+     * idle timer; bytes lost while asleep */
+    QEMUTimer *idle;
+    bool ll_on, ll_going, ll_asleep;
+    uint32_t ll_lost;
     int inq_next;
     int64_t inq_start, inq_end;
     int name_of;
@@ -194,6 +207,28 @@ static void brf_later(void *opaque)
     }
 }
 
+/* Something was said: the radio stays awake another 200 ms. */
+static void brf_busy(Brf6150Chardev *s)
+{
+    if (s->ll_on && !s->ll_asleep) {
+        timer_mod(s->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200000000LL);
+    }
+}
+
+static void brf_idle(void *opaque)
+{
+    Brf6150Chardev *s = opaque;
+    uint8_t b = 0x30;
+
+    if (s->ll_asleep || s->ll_going || s->inq_next < 4 || s->name_of >= 0
+        || s->out_n > 0 || s->cmd_n > 0) {
+        brf_busy(s);
+        return;
+    }
+    s->ll_going = true;
+    brf_queue(s, &b, 1);
+}
+
 static void brf_command(Brf6150Chardev *s)
 {
     static const uint8_t version[] = {
@@ -214,6 +249,8 @@ static void brf_command(Brf6150Chardev *s)
         break;
     case 0x1009:
         brf_complete(s, opcode, addr, sizeof(addr));
+        s->ll_on = true;
+        brf_busy(s);
         break;
     case 0x0401:                /* Inquiry: LAP, length, responses */
         brf_status(s, opcode);
@@ -258,6 +295,24 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
     for (i = 0; i < len; i++) {
         uint8_t b = buf[i];
 
+        if (s->cmd_n == 0 && b >= 0x30 && b <= 0x33) {
+            if (b == 0x31 && s->ll_going) {
+                s->ll_going = false;
+                s->ll_asleep = true;
+            } else if (b == 0x32 && s->ll_asleep) {
+                uint8_t a = 0x33;
+
+                s->ll_asleep = false;
+                brf_queue(s, &a, 1);
+                brf_busy(s);
+            }
+            continue;
+        }
+        if (s->ll_asleep) {
+            s->ll_lost++;
+            continue;
+        }
+        brf_busy(s);
         if (s->cmd_n == 0 && b != 0x01) {
             continue;           /* only commands are answered */
         }
@@ -277,6 +332,7 @@ static void brf_open(Chardev *chr, ChardevBackend *backend,
 
     s->pace = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_pace, s);
     s->later = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_later, s);
+    s->idle = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_idle, s);
     s->inq_next = 4;
     s->name_of = -1;
     *be_opened = true;
@@ -291,6 +347,9 @@ static void brf_finalize(Object *obj)
     }
     if (s->later) {
         timer_free(s->later);
+    }
+    if (s->idle) {
+        timer_free(s->idle);
     }
 }
 
