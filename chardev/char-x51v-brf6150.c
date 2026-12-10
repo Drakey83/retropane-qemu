@@ -96,6 +96,10 @@ struct Brf6150Chardev {
     /* device 0 is a bonded keyboard (the chardev's id "btbond") that
      * pages the host once page scan is on; this connection came from it */
     bool bond, incoming;
+    /* pages the headset has let pass unanswered since the emulator started
+     * (it misses the first, as the Astro A50 did: retropane-os
+     * bta2dp-0023, found by inquiry, then page timeout 0x04) */
+    unsigned head_missed;
     QEMUTimer *page;
     /* the connection: its device (-1 none), encrypted, the key kept */
     int conn;
@@ -1105,6 +1109,13 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         for (k = 0; k < 3 && memcmp(d, brf_devices[k].addr, 6); k++) {
         }
         e[0] = (k <= 1 && s->conn < 0) ? 0x00 : 0x04;
+        if (k == 1 && e[0] == 0 && s->head_missed < 1) {
+            /* the headset misses its first page: the host must page again */
+            s->head_missed++;
+            e[0] = 0x04;
+            qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the headset misses "
+                          "this page (page timeout)\n");
+        }
         e[1] = CONN_HANDLE & 0xFF;
         e[2] = CONN_HANDLE >> 8;
         memcpy(e + 3, d, 6);
