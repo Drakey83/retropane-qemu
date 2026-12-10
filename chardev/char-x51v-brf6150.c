@@ -344,8 +344,7 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
                 s->speed_changed = false;
                 qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the first command "
                               "after the speed change lost: Hardware Error "
-                              "0x06
-");
+                              "0x06\n");
                 brf_queue(s, err, sizeof(err));
             } else {
                 brf_command(s);
@@ -380,8 +379,7 @@ void x51v_brf6150_reset_line(bool running)
     } else if (!s->line) {
         s->held = false;
         qemu_log_mask(LOG_UNIMP, "x51v-brf6150: out of reset (%u bytes "
-                      "lost before)
-", s->held_lost);
+                      "lost before)\n", s->held_lost);
     }
     s->line = running;
 }
