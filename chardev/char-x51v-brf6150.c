@@ -127,6 +127,7 @@ struct Brf6150Chardev {
     uint8_t rf_dlci;
     unsigned rf_credits;
     int hf_step;
+    bool hsp;                   /* the headset has the Headset profile only */
     char hf_line[128];
     unsigned hf_n;
     /* the voice link: up; the host's SCO packet being read (from its
@@ -566,8 +567,24 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
     if (n < 5 || p[0] != 0x06) {
         return;
     }
-    if (s->conn == 1 && n >= 10 && p[5] == 0x35 && p[7] == 0x19
+    if (s->conn == 1 && s->hsp && n >= 10 && p[5] == 0x35 && p[7] == 0x19
         && p[8] == 0x11 && p[9] == 0x1E) {
+        /* an HSP-only headset: no Handsfree record, an empty list */
+        rsp[0] = 0x07;
+        rsp[1] = p[1];
+        rsp[2] = p[2];
+        rsp[3] = 0;
+        rsp[4] = 5;
+        rsp[5] = 0;
+        rsp[6] = 2;
+        rsp[7] = 0x35;
+        rsp[8] = 0;
+        rsp[9] = 0;
+        brf_frame(s, c->theirs, rsp, 10);
+        return;
+    }
+    if (s->conn == 1 && n >= 10 && p[5] == 0x35 && p[7] == 0x19
+        && p[8] == 0x11 && (p[9] == 0x1E || p[9] == 0x08)) {
         /* Handsfree: ((L2CAP), (RFCOMM, channel 1)) */
         static const uint8_t hf[] = {
             0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x1E,
@@ -576,6 +593,7 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
         };
 
         memcpy(rec, hf, sizeof(hf));
+        rec[7] = p[9];          /* Handsfree 0x111E or Headset 0x1108 */
         r = sizeof(hf);
         goto send;
     }
@@ -872,14 +890,24 @@ static const char *const brf_hf_script[] = {
     "AT+VGS=9\r", "AT+IPHONEACCEV=1,1,6\r",
 };
 
+/* A headset with the Headset profile only (the chardev's id "bthsp"): no
+ * service level connection, its button pressed (HSP's AT+CKPD=200) and its
+ * speaker volume. */
+static const char *const brf_hs_script[] = {
+    "AT+CKPD=200\r", "AT+VGS=9\r",
+};
+
 static void brf_hf_next(Brf6150Chardev *s, BrfChan *c)
 {
     const char *l;
+    const char *const *script = s->hsp ? brf_hs_script : brf_hf_script;
+    int n = s->hsp ? (int)ARRAY_SIZE(brf_hs_script)
+                   : (int)ARRAY_SIZE(brf_hf_script);
 
-    if (s->hf_step >= (int)ARRAY_SIZE(brf_hf_script) || !s->rf_credits) {
+    if (s->hf_step >= n || !s->rf_credits) {
         return;
     }
-    l = brf_hf_script[s->hf_step++];
+    l = script[s->hf_step++];
     s->rf_credits--;
     /* each line gives the host back the credit its answer will use */
     brf_rf_send(s, c, s->rf_dlci, false, 0xEF, 1, (const uint8_t *)l,
@@ -1608,6 +1636,7 @@ static void brf_open(Chardev *chr, ChardevBackend *backend,
     s->inq_next = 4;
     s->name_of = -1;
     s->pad = chr->label && !strcmp(chr->label, "btpad");
+    s->hsp = chr->label && !strcmp(chr->label, "bthsp");
     s->bond = chr->label && !strcmp(chr->label, "btbond");
     s->page = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_page, s);
     if (s->bond) {
