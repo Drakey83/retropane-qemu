@@ -109,15 +109,26 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 #define IE_MEMORY_MAP       0x0008
 
 /* The memory map's words: code, WEP cache, templates, queues, pool; each
- * start and end. The firmware's own: the code's end and the pool's end. */
-#define MAP_CODE_END        0xA000u
-#define MAP_POOL_END        0x14000u
+ * start and end. The firmware's own, as the X51v's answered (retropane-os
+ * R649, kit os-0014): the code's end 0xAA00 and the pool's end 0xFD44. */
+#define MAP_CODE_END        0xAA00u
+#define MAP_POOL_END        0xFD44u
 #define WEP_CACHE           0x400u
 #define AP_CHANNEL          6
 #define BEACON_NS           102400000LL
-#define POOL_AT             0xC000u
-#define RX_BUF_SIZE         0x800u
-#define RX_BUFS             8u
+/* Received frames in 256-byte blocks chained as a send's are (the link
+ * word at +0: the next block's address over 32, CHAIN_END on the last):
+ * the first holds the 12-byte header from +4 and 240 bytes of the frame
+ * from +16, each after 252 from +4 (the X51v, R650/R649). The model's
+ * own blocks lie past the pool's end, clear of the host's areas. */
+#define RX_BLOCKS_AT        0x10000u
+#define RX_BLOCK            0x100u
+#define RX_NBLOCKS          64u
+#define RX_FIRST_ROOM       (RX_BLOCK - RX_FRAME_AT)
+#define RX_ROOM             (RX_BLOCK - 4)
+/* The received level RetroPane-AP's frames carry (+0x2C and the header's
+ * +6; the X51v read 37-94, the owner's access point 78-83). */
+#define RX_LEVEL            80
 
 /* Descriptors (acx100.md "Receive and transmit"). */
 #define TXD_BUF             0x08
@@ -130,7 +141,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vAcx100State, X51V_ACX100)
 #define RXD_CTL             0x28
 #define RXD_RATE            0x29
 #define RXD_STATUS          0x2A
-#define RXD_SIGNAL          0x2E
+#define RXD_SNR             0x2B
+#define RXD_SIGNAL          0x2C
+#define RXD_UNUSED          0x2E    /* read 8 on every frame (R648) */
 #define RX_FRAME_AT         16
 #define RING_MAX            256
 
@@ -153,7 +166,7 @@ struct X51vAcx100State {
     uint32_t commands;      /* doorbells rung since power-up */
     uint32_t tx_next;       /* the next transmit descriptor (0: none) */
     uint32_t rx_next;       /* the next receive descriptor (0: none) */
-    uint32_t rx_buf;        /* the next pool buffer handed out */
+    uint32_t rx_buf;        /* the next receive block handed out */
     uint32_t sent;          /* frames sent since power-up */
     uint32_t received;      /* frames given to the host */
     uint32_t map[10];       /* the memory map as the host wrote it */
@@ -270,7 +283,7 @@ static const uint8_t ap_bssid[6] = { 0x02, 0x52, 0x50, 0x00, 0x00, 0x01 };
  * descriptor the chip owns, its interrupt raised. */
 static void acx_ap_deliver(X51vAcx100State *s, const uint8_t *f, uint32_t n)
 {
-    uint32_t d = s->rx_next, buf, i;
+    uint32_t d = s->rx_next, buf, i, at, done, take, next;
     uint8_t ctl;
 
     if (!d) {
@@ -282,18 +295,36 @@ static void acx_ap_deliver(X51vAcx100State *s, const uint8_t *f, uint32_t n)
                       "RetroPane-AP's frame dropped\n");
         return;
     }
-    buf = POOL_AT + (s->rx_buf++ % RX_BUFS) * RX_BUF_SIZE;
-    for (i = 0; i < RX_FRAME_AT; i++) {
+    buf = RX_BLOCKS_AT + (s->rx_buf++ % RX_NBLOCKS) * RX_BLOCK;
+    for (i = 4; i < RX_FRAME_AT; i++) {
         acx_mem_byte_set(s, buf + i, 0);
     }
-    for (i = 0; i < n; i++) {
+    /* the header's level (+6) and SNR (+7), as the descriptor's */
+    acx_mem_byte_set(s, buf + 4 + 6, RX_LEVEL);
+    take = n < RX_FIRST_ROOM ? n : RX_FIRST_ROOM;
+    for (i = 0; i < take; i++) {
         acx_mem_byte_set(s, buf + RX_FRAME_AT + i, f[i]);
     }
+    at = buf;
+    done = take;
+    while (done < n) {
+        next = RX_BLOCKS_AT + (s->rx_buf++ % RX_NBLOCKS) * RX_BLOCK;
+        acx_mem_set(s, at, (next >> 5) & 0x7FFFF);
+        take = n - done < RX_ROOM ? n - done : RX_ROOM;
+        for (i = 0; i < take; i++) {
+            acx_mem_byte_set(s, next + 4 + i, f[done + i]);
+        }
+        done += take;
+        at = next;
+    }
+    acx_mem_set(s, at, CHAIN_END);
     acx_mem_set(s, d + RXD_BUF, buf);
     acx_mem_half_set(s, d + RXD_LEN, n);
     acx_mem_byte_set(s, d + RXD_RATE, 110);
     acx_mem_byte_set(s, d + RXD_STATUS, 1);
-    acx_mem_byte_set(s, d + RXD_SIGNAL, 60);
+    acx_mem_byte_set(s, d + RXD_SNR, 0);
+    acx_mem_byte_set(s, d + RXD_SIGNAL, RX_LEVEL);
+    acx_mem_byte_set(s, d + RXD_UNUSED, 8);
     acx_mem_byte_set(s, d + RXD_CTL, 0xC0);
     s->rx_next = acx_mem_word(s, d);
     s->received++;

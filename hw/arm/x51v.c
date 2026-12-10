@@ -52,7 +52,7 @@
 #define X51V_GPIO_POWER     0   /* power button (low at rest) */
 #define X51V_GPIO_CF_DETECT 13  /* CF card detect (low = card in) */
 #define X51V_GPIO_CF_READY  84  /* CF slot powered (high) */
-#define X51V_GPIO_WIFI_RESET 89 /* ACX100 reset (high = running) */
+#define X51V_GPIO_WIFI_RESET 89 /* ACX100 reset (high = held, low = running) */
 #define X51V_GPIO_HP_DETECT 83  /* headphone jack: high = in, with audio powered */
 #define X51V_GPIO_AUDIO_ON  96  /* reads 1 whenever audio is powered */
 #define X51V_GPIO_I2C_GATE  82  /* the codec's I2C gate (high for each transfer: Dell's wavedev.dll) */
@@ -352,9 +352,11 @@ static void x51v_tap_uhc_port2(DeviceState *udc)
 /*
  * The ACX100 Wi-Fi chip on PC Card socket 0 (hw/misc/x51v-acx100.c):
  * powered while the CPLD's five power bits are set ("wifi-power") and
- * out of reset while GPIO89 is high (retropane-os cpld.md). The reset
- * line starts at the CPLD's "wifi-on" (Windows Mobile handing over with
- * its Wi-Fi on), then follows GPIO89 as an output.
+ * out of reset while GPIO89 is low (the X51v 2026-12-09, retropane-os
+ * R649: 0 with Wi-Fi on; AxDroid's board file holds it high while the chip
+ * powers up). The reset line starts at the CPLD's "wifi-on" (Windows
+ * Mobile handing over with its Wi-Fi on: GPIO89 low), then follows GPIO89
+ * as an output.
  */
 typedef struct X51vWifi {
     void *socket;
@@ -383,8 +385,17 @@ static void x51v_wifi_reset(void *opaque, int n, int level)
 {
     X51vWifi *w = opaque;
 
-    w->running = level;
+    w->running = !level;
     x51v_wifi_update(w);
+}
+
+/* The BRF6150's reset line (CPLD 0x18 bit 0) to its model
+ * (chardev/char-x51v-brf6150.c), when one is open. */
+void x51v_brf6150_reset_line(bool running);
+
+static void x51v_bt_run(void *opaque, int n, int level)
+{
+    x51v_brf6150_reset_line(level);
 }
 
 static void x51v_init(MachineState *machine)
@@ -546,7 +557,7 @@ static void x51v_init(MachineState *machine)
 
     /* The ACX100 Wi-Fi chip, always in socket 0 (x51v_wifi_update).
      * `-global x51v-cpld.wifi-on=true` hands over with Wi-Fi on: the power
-     * bits set and GPIO89 high. */
+     * bits set and GPIO89 low (running). */
     {
         X51vWifi *w = g_new0(X51vWifi, 1);
         DeviceState *chip = qdev_new(TYPE_X51V_ACX100);
@@ -559,11 +570,13 @@ static void x51v_init(MachineState *machine)
                                               &error_fatal);
         pxa2xx_pcmcia_attach(mpu->pcmcia[0], w->chip);
         qemu_set_irq(qdev_get_gpio_in(mpu->gpio, X51V_GPIO_WIFI_RESET),
-                     w->running);
+                     !w->running);
         qdev_connect_gpio_out(mpu->gpio, X51V_GPIO_WIFI_RESET,
                               qemu_allocate_irq(x51v_wifi_reset, w, 0));
         qdev_connect_gpio_out_named(cpld, "wifi-power", 0,
                                     qemu_allocate_irq(x51v_wifi_power, w, 0));
+        qdev_connect_gpio_out_named(cpld, "bt-run", 0,
+                                    qemu_allocate_irq(x51v_bt_run, NULL, 0));
         x51v_wifi_update(w);
     }
 

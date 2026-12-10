@@ -88,7 +88,7 @@ static const uint16_t cpld_status[NREGS] = {
 };
 
 enum { OUT_CF_POWER, OUT_CF_RESET, OUT_BACKLIGHT, OUT_CODEC_POWER,
-       OUT_WIFI_POWER, NOUTS };
+       OUT_WIFI_POWER, OUT_BT_RUN, NOUTS };
 
 struct X51vCpldState {
     SysBusDevice parent_obj;
@@ -111,6 +111,8 @@ static void cpld_update_outputs(X51vCpldState *s)
                  !!(s->regs[R_CTL18 / 2] & BACKLIGHT_EN));
     qemu_set_irq(s->out[OUT_CODEC_POWER],
                  !!(s->regs[R_PWR1C / 2] & CODEC_POWER));
+    /* the BRF6150's reset line (0x18 bit 0; set = running) */
+    qemu_set_irq(s->out[OUT_BT_RUN], !!(s->regs[R_CTL18 / 2] & 0x0001));
     qemu_set_irq(s->out[OUT_WIFI_POWER],
                  (s->regs[R_PWR02 / 2] & WIFI_02) &&
                  (s->regs[R_PWR1C / 2] & WIFI_1C) &&
@@ -192,6 +194,7 @@ static void cpld_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_out_named(dev, &s->out[OUT_BACKLIGHT], "backlight", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_CODEC_POWER], "codec-power", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_WIFI_POWER], "wifi-power", 1);
+    qdev_init_gpio_out_named(dev, &s->out[OUT_BT_RUN], "bt-run", 1);
 }
 
 static Property cpld_properties[] = {

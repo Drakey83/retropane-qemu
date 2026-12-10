@@ -28,7 +28,15 @@
  *   answers 0x31. Asleep, it answers the host's 0x32 with 0x33 and wakes;
  *   any other byte sent to it asleep is lost (counted), as a sleeping
  *   chip's UART would lose it.
- * Not modelled: the baud change (the UART model has no line speed),
+ * - Hand-over (the X51v 2026-12-09, retropane-os R649): the radio Windows
+ *   Mobile leaves answers nothing (every byte lost, counted) until its
+ *   reset line (CPLD 0x18 bit 0, "bt-run") is pulled low and released;
+ *   the reset clears its state (sleep off, any inquiry ended).
+ * - The speed change (TI's 0xFF36): its Command Complete, then the next
+ *   whole command is answered with HCI Hardware Error, code 0x06, never
+ *   its own answer (the X51v 2026-12-09: the first command at the new
+ *   speed is lost).
+ * Not modelled: the baud change itself (the UART model has no line speed),
  * connections. Assumed: what turns sleep on (the ROM or a vendor
  * command; here the address read), the 200 ms.
  *
@@ -66,6 +74,10 @@ struct Brf6150Chardev {
     QEMUTimer *idle;
     bool ll_on, ll_going, ll_asleep;
     uint32_t ll_lost;
+    /* answering nothing until reset (hand-over, or the line low); the
+     * reset line's level; a speed change just answered */
+    bool held, line, speed_changed;
+    uint32_t held_lost;
     int inq_next;
     int64_t inq_start, inq_end;
     int name_of;
@@ -252,6 +264,10 @@ static void brf_command(Brf6150Chardev *s)
         s->ll_on = true;
         brf_busy(s);
         break;
+    case 0xFF36:                /* TI's speed change */
+        brf_complete(s, opcode, NULL, 0);
+        s->speed_changed = true;
+        break;
     case 0x0401:                /* Inquiry: LAP, length, responses */
         brf_status(s, opcode);
         s->inq_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -292,6 +308,10 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
     Brf6150Chardev *s = CHARDEV_X51V_BRF6150(chr);
     int i;
 
+    if (s->held) {
+        s->held_lost += len;
+        return len;
+    }
     for (i = 0; i < len; i++) {
         uint8_t b = buf[i];
 
@@ -318,17 +338,63 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
         }
         s->cmd[s->cmd_n++] = b;
         if (s->cmd_n >= 4 && s->cmd_n == 4u + s->cmd[3]) {
-            brf_command(s);
+            if (s->speed_changed) {
+                static const uint8_t err[] = { 0x04, 0x10, 0x01, 0x06 };
+
+                s->speed_changed = false;
+                qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the first command "
+                              "after the speed change lost: Hardware Error "
+                              "0x06
+");
+                brf_queue(s, err, sizeof(err));
+            } else {
+                brf_command(s);
+            }
             s->cmd_n = 0;
         }
     }
     return len;
 }
 
+/* The open model, for the reset line (one radio on the board). */
+static Brf6150Chardev *brf_board;
+
+void x51v_brf6150_reset_line(bool running);
+void x51v_brf6150_reset_line(bool running)
+{
+    Brf6150Chardev *s = brf_board;
+
+    if (!s) {
+        return;
+    }
+    if (!running) {
+        /* in reset: its state gone */
+        s->held = true;
+        s->ll_on = s->ll_going = s->ll_asleep = false;
+        s->speed_changed = false;
+        s->cmd_n = 0;
+        s->inq_next = 4;
+        s->name_of = -1;
+        timer_del(s->later);
+        timer_del(s->idle);
+    } else if (!s->line) {
+        s->held = false;
+        qemu_log_mask(LOG_UNIMP, "x51v-brf6150: out of reset (%u bytes "
+                      "lost before)
+", s->held_lost);
+    }
+    s->line = running;
+}
+
 static void brf_open(Chardev *chr, ChardevBackend *backend,
                      bool *be_opened, Error **errp)
 {
     Brf6150Chardev *s = CHARDEV_X51V_BRF6150(chr);
+
+    /* Windows Mobile's radio: line high, answering nothing until reset */
+    s->held = true;
+    s->line = true;
+    brf_board = s;
 
     s->pace = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_pace, s);
     s->later = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_later, s);
@@ -342,6 +408,9 @@ static void brf_finalize(Object *obj)
 {
     Brf6150Chardev *s = CHARDEV_X51V_BRF6150(obj);
 
+    if (brf_board == s) {
+        brf_board = NULL;
+    }
     if (s->pace) {
         timer_free(s->pace);
     }
