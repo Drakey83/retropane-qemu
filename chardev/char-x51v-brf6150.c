@@ -93,8 +93,9 @@ struct Brf6150Chardev {
     bool ll_waking;
     /* device 0 is a game controller (the chardev's id "btpad") */
     bool pad;
-    /* device 0 is a bonded keyboard (the chardev's id "btbond") that
-     * pages the host once page scan is on; this connection came from it */
+    /* device 0 is a bonded keyboard (the chardev's id "btbond"), or a
+     * bonded controller ("btpadbond"), that pages the host once page scan
+     * is on; this connection came from it */
     bool bond, incoming;
     /* pages the headset has let pass unanswered since the emulator started
      * (it misses the first, as the Astro A50 did: retropane-os
@@ -264,6 +265,13 @@ static void brf_status(Brf6150Chardev *s, uint16_t opcode)
  * Requests). Its script: the Windows key, Down 24 times and Enter, each
  * pressed and let go (the shell's Start menu's last entry, "Back to
  * loader" in test images).
+ *
+ * A bonded controller (the chardev's id "btpadbond"; retropane-os R670,
+ * the OS's controller list): the same reconnect, the controller's own
+ * reports: button 3, the stick down 24 times, button 1, each let go. In
+ * the PS4's button order button 3 is Back and button 1 nothing, so only a
+ * host that maps the controller through its list (button 3 Start, button
+ * 1 A) reaches "Back to loader".
  */
 #define CONN_HANDLE 0x0010
 #define SCO_HANDLE  0x0020
@@ -519,7 +527,7 @@ static void brf_play(void *opaque)
         return;
     }
     r[0] = 0xA1;
-    if (s->bond) {
+    if (s->bond && !s->pad) {
         int k = s->script;
 
         memset(r + 1, 0, 8);
@@ -531,6 +539,21 @@ static void brf_play(void *opaque)
             r[3] = 0x28;        /* Enter */
         }
         brf_frame(s, i->theirs, r, 9);
+    } else if (s->pad && s->bond) {
+        int k = s->script;
+
+        /* report 1, the stick centred, no button held */
+        r[1] = 1;
+        r[2] = r[3] = 0x80;
+        r[4] = r[5] = 0;
+        if (k == 0) {
+            r[4] = 0x04;        /* button 3 */
+        } else if (k % 2 == 0 && k < 2 + 2 * BOND_DOWNS) {
+            r[3] = 0xFF;        /* the stick down */
+        } else if (k == 2 + 2 * BOND_DOWNS) {
+            r[4] = 0x01;        /* button 1 */
+        }
+        brf_frame(s, i->theirs, r, 6);
     } else if (s->pad) {
         memcpy(r + 1, brf_pad_script[s->script], 5);
         brf_frame(s, i->theirs, r, 6);
@@ -1635,9 +1658,11 @@ static void brf_open(Chardev *chr, ChardevBackend *backend,
     s->play = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_play, s);
     s->inq_next = 4;
     s->name_of = -1;
-    s->pad = chr->label && !strcmp(chr->label, "btpad");
+    s->pad = chr->label && (!strcmp(chr->label, "btpad")
+                            || !strcmp(chr->label, "btpadbond"));
     s->hsp = chr->label && !strcmp(chr->label, "bthsp");
-    s->bond = chr->label && !strcmp(chr->label, "btbond");
+    s->bond = chr->label && (!strcmp(chr->label, "btbond")
+                             || !strcmp(chr->label, "btpadbond"));
     s->page = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_page, s);
     if (s->bond) {
         memcpy(s->key, BRF_BOND_KEY, 16);
