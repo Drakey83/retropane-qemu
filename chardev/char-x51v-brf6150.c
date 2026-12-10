@@ -92,6 +92,10 @@ struct Brf6150Chardev {
     bool ll_waking;
     /* device 0 is a game controller (the chardev's id "btpad") */
     bool pad;
+    /* device 0 is a bonded keyboard (the chardev's id "btbond") that
+     * pages the host once page scan is on; this connection came from it */
+    bool bond, incoming;
+    QEMUTimer *page;
     /* the connection: its device (-1 none), encrypted, the key kept */
     int conn;
     bool enc, keyed, boot;
@@ -223,11 +227,33 @@ static void brf_status(Brf6150Chardev *s, uint16_t opcode)
  * Number Of Completed Packets. Asleep (HCILL), the radio wakes the host
  * with 0x32 before anything it has to send.
  * Assumed: the buffer sizes Read Buffer Size gives (339 bytes, 8).
+ *
+ * A bonded keyboard (the chardev's id "btbond"; retropane-os R667, the
+ * OS's Bluetooth input): device 0 already paired, its link key
+ * BRF_BOND_KEY kept on both sides (through the radio's reset: the key is
+ * the keyboard's). Once the host turns page scan on (Write_Scan_Enable
+ * with bit 1), the keyboard pages it 0.5 s later: Connection Request;
+ * Accept gives Connection Complete, Reject a failed one with its reason.
+ * The host authenticates with the kept key (Link Key Request Reply,
+ * compared) and encrypts; then the keyboard opens HID's control channel
+ * and, once that is configured both ways, the interrupt channel, as a
+ * HID device does on reconnecting (the host answers its Connection
+ * Requests). Its script: the Windows key, Down 24 times and Enter, each
+ * pressed and let go (the shell's Start menu's last entry, "Back to
+ * loader" in test images).
  */
 #define CONN_HANDLE 0x0010
 #define ACL_LEN     339
 #define ACL_NUM     8
 #define DEV_PIECE   100
+/* the bonded keyboard's link key */
+static const uint8_t BRF_BOND_KEY[16] = {
+    0x52, 0x65, 0x74, 0x72, 0x6F, 0x50, 0x61, 0x6E,
+    0x65, 0x42, 0x6F, 0x6E, 0x64, 0x4B, 0x65, 0x79,
+};
+/* its script: the Windows key, Down x 24, Enter, each with its release */
+#define BOND_DOWNS  24
+#define BOND_REPORTS (2 + 2 * BOND_DOWNS + 2)
 
 static uint16_t brf_le16(const uint8_t *p)
 {
@@ -361,12 +387,72 @@ static void brf_drop(Brf6150Chardev *s)
     s->media_packets = s->media_frames = s->media_bad = s->media_bytes = 0;
     s->streaming = false;
     s->conn = -1;
+    s->incoming = false;
     s->enc = false;
     s->boot = false;
     s->script = -1;
     s->frame_n = 0;
     memset(s->ch, 0, sizeof(s->ch));
     timer_del(s->play);
+}
+
+/* The bonded keyboard opens `psm` (an L2CAP Connection Request). */
+static void brf_open_chan(Brf6150Chardev *s, uint16_t psm)
+{
+    uint8_t a[4];
+    BrfChan *c;
+    int i;
+
+    for (i = 0; i < 4 && s->ch[i].up; i++) {
+    }
+    if (i == 4) {
+        return;
+    }
+    c = &s->ch[i];
+    memset(c, 0, sizeof(*c));
+    c->up = true;
+    c->psm = psm;
+    c->ours = 0x0040 + i;
+    a[0] = psm & 0xFF;
+    a[1] = psm >> 8;
+    a[2] = c->ours & 0xFF;
+    a[3] = c->ours >> 8;
+    brf_sig(s, 0x02, ++s->sig_id, a, 4);
+}
+
+/* A reconnecting keyboard: the control channel first, the interrupt
+ * channel once the control channel is configured both ways. */
+static void brf_next_chan(Brf6150Chardev *s)
+{
+    BrfChan *c = brf_chan_psm(s, 0x11);
+
+    if (!s->incoming || !s->enc) {
+        return;
+    }
+    if (!c) {
+        brf_open_chan(s, 0x11);
+    } else if (c->conf_in && c->conf_out && !brf_chan_psm(s, 0x13)) {
+        brf_open_chan(s, 0x13);
+    }
+}
+
+/* The bonded keyboard pages the host. */
+static void brf_page(void *opaque)
+{
+    Brf6150Chardev *s = opaque;
+    uint8_t e[10];
+
+    if (!s->bond || s->conn >= 0 || s->held) {
+        return;
+    }
+    memcpy(e, brf_devices[0].addr, 6);
+    e[6] = brf_class(s, 0) & 0xFF;
+    e[7] = (brf_class(s, 0) >> 8) & 0xFF;
+    e[8] = brf_class(s, 0) >> 16;
+    e[9] = 1;                   /* ACL */
+    qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the bonded keyboard pages the "
+                  "host\n");
+    brf_event(s, 0x04, e, 10);
 }
 
 /* Both HID channels open (and a keyboard switched to boot): the script. */
@@ -387,13 +473,26 @@ static void brf_play(void *opaque)
     Brf6150Chardev *s = opaque;
     BrfChan *i = brf_chan_psm(s, 0x13);
     uint8_t r[1 + 8];
-    int n = s->pad ? ARRAY_SIZE(brf_pad_script) : ARRAY_SIZE(brf_kb_script);
+    int n = s->bond ? BOND_REPORTS
+        : s->pad ? ARRAY_SIZE(brf_pad_script) : ARRAY_SIZE(brf_kb_script);
 
     if (!i || s->script < 0 || s->script >= n) {
         return;
     }
     r[0] = 0xA1;
-    if (s->pad) {
+    if (s->bond) {
+        int k = s->script;
+
+        memset(r + 1, 0, 8);
+        if (k == 0) {
+            r[1] = 0x08;        /* left GUI: the Windows key */
+        } else if (k % 2 == 0 && k < 2 + 2 * BOND_DOWNS) {
+            r[3] = 0x51;        /* Down */
+        } else if (k == 2 + 2 * BOND_DOWNS) {
+            r[3] = 0x28;        /* Enter */
+        }
+        brf_frame(s, i->theirs, r, 9);
+    } else if (s->pad) {
         memcpy(r + 1, brf_pad_script[s->script], 5);
         brf_frame(s, i->theirs, r, 6);
     } else {
@@ -590,6 +689,25 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         a[2] = a[3] = 0;
         brf_sig(s, 0x04, ++s->sig_id, a, 4);
         break;
+    case 0x03:                  /* connection response (to the device) */
+        if (n < 8 || !(c = brf_chan(s, brf_le16(d + 2)))) {
+            return;
+        }
+        if (brf_le16(d + 4) == 1) {
+            return;             /* pending: the answer comes later */
+        }
+        if (brf_le16(d + 4) != 0) {
+            qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the host refused PSM "
+                          "0x%04x (result %u)\n", c->psm, brf_le16(d + 4));
+            c->up = false;
+            return;
+        }
+        c->theirs = brf_le16(d);
+        a[0] = c->theirs & 0xFF;
+        a[1] = c->theirs >> 8;
+        a[2] = a[3] = 0;
+        brf_sig(s, 0x04, ++s->sig_id, a, 4);
+        break;
     case 0x04:                  /* configuration request */
         if (n < 4 || !(c = brf_chan(s, brf_le16(d)))) {
             return;
@@ -600,6 +718,7 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         brf_sig(s, 0x05, id, a, 6);
         c->conf_in = true;
         brf_ready(s);
+        brf_next_chan(s);
         break;
     case 0x05:                  /* configuration response */
         if (n < 6 || !(c = brf_chan(s, brf_le16(d)))) {
@@ -608,6 +727,7 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         if (brf_le16(d + 4) == 0) {
             c->conf_out = true;
             brf_ready(s);
+            brf_next_chan(s);
         }
         break;
     case 0x06:                  /* disconnection request */
@@ -742,6 +862,35 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         }
         brf_event(s, 0x03, e, 11);
         return true;
+    case 0x0409:                /* Accept Connection Request */
+    case 0x040A:                /* Reject Connection Request */
+        brf_status(s, opcode);
+        if (n < 6 || !s->bond || s->conn >= 0
+            || memcmp(d, brf_devices[0].addr, 6)) {
+            return true;
+        }
+        e[0] = opcode == 0x0409 ? 0x00 : (n >= 7 ? d[6] : 0x0F);
+        e[1] = CONN_HANDLE & 0xFF;
+        e[2] = CONN_HANDLE >> 8;
+        memcpy(e + 3, d, 6);
+        e[9] = 1;
+        e[10] = 0;
+        if (e[0] == 0) {
+            brf_drop(s);
+            s->conn = 0;
+            s->incoming = true;
+        }
+        qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the host %s the bonded "
+                      "keyboard\n", e[0] == 0 ? "accepted" : "rejected");
+        brf_event(s, 0x03, e, 11);
+        return true;
+    case 0x0C1A:                /* Write Scan Enable */
+        brf_complete(s, opcode, NULL, 0);
+        if (s->bond && n >= 1 && (d[0] & 0x02) && s->conn < 0) {
+            timer_mod(s->page, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                      + 500000000LL);
+        }
+        return true;
     case 0x0411:                /* Authentication Requested */
         brf_status(s, opcode);
         if (s->conn >= 0) {
@@ -807,6 +956,7 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         e[2] = CONN_HANDLE >> 8;
         e[3] = s->enc;
         brf_event(s, 0x08, e, 4);
+        brf_next_chan(s);
         return true;
     case 0x0406:                /* Disconnect */
         brf_status(s, opcode);
@@ -1081,9 +1231,11 @@ void x51v_brf6150_reset_line(bool running)
         s->name_of = -1;
         s->ll_waking = false;
         s->acl_n = 0;
-        s->keyed = false;
+        /* the keyboard's own key outlives the radio's reset */
+        s->keyed = s->bond;
         brf_drop(s);
         timer_del(s->later);
+        timer_del(s->page);
         timer_del(s->idle);
     } else if (!s->line) {
         s->held = false;
@@ -1110,6 +1262,12 @@ static void brf_open(Chardev *chr, ChardevBackend *backend,
     s->inq_next = 4;
     s->name_of = -1;
     s->pad = chr->label && !strcmp(chr->label, "btpad");
+    s->bond = chr->label && !strcmp(chr->label, "btbond");
+    s->page = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_page, s);
+    if (s->bond) {
+        memcpy(s->key, BRF_BOND_KEY, 16);
+        s->keyed = true;
+    }
     brf_drop(s);
     *be_opened = true;
 }
@@ -1132,6 +1290,9 @@ static void brf_finalize(Object *obj)
     }
     if (s->play) {
         timer_free(s->play);
+    }
+    if (s->page) {
+        timer_free(s->page);
     }
 }
 
