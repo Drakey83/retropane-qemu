@@ -235,7 +235,8 @@ static void brf_status(Brf6150Chardev *s, uint16_t opcode)
  * game controller) and device 1 (the headset) answer their page; the
  * phone times out. Legacy pairing: no key kept, so a PIN is asked; the
  * keyboard takes any 16 digits (its user types what the host shows), the
- * controller and the headset only their fixed "0000". The headset is an
+ * controller its fixed "1234" (a generic one's; a host tries the common
+ * PINs in turn) and the headset its fixed "0000". The headset is an
  * A2DP sink: SDP's AudioSink record (AVDTP on PSM 0x19), AVDTP's
  * discover, capabilities (SBC, everything, bitpool 2-53), configuration,
  * open, start, suspend, close and abort accepted, and the media packets
@@ -1196,7 +1197,11 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         unsigned len = n >= 7 ? d[6] : 0, i;
 
         brf_complete(s, opcode, d, 6);
-        if (s->pad || s->conn == 1) {
+        if (s->pad) {
+            /* a generic controller's fixed PIN: 1234, not 0000 (a host
+             * must try the common ones in turn) */
+            ok = len == 4 && n >= 23 && !memcmp(d + 7, "1234", 4);
+        } else if (s->conn == 1) {
             ok = len == 4 && n >= 23 && !memcmp(d + 7, "0000", 4);
         } else if (len == 16 && n >= 23) {
             ok = true;
