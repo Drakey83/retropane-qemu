@@ -543,7 +543,9 @@ static void brf_play(void *opaque)
     }
 }
 
-/* SDP: a ServiceSearchAttributeRequest answered with the one HID record. */
+/* SDP: a ServiceSearchAttributeRequest answered with the record its UUID
+ * asks for: the headset's sink or hands-free record, the controller's
+ * Device ID record (0x1200) or else its HID record. */
 static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
                     unsigned n)
 {
@@ -574,6 +576,20 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
 
         memcpy(rec, hf, sizeof(hf));
         r = sizeof(hf);
+        goto send;
+    }
+    if (s->pad && n >= 10 && p[5] == 0x35 && p[7] == 0x19
+        && p[8] == 0x12 && p[9] == 0x00) {
+        /* Device ID: vendor 0x5250, product 0x4B01 (RetroPane's own IDs:
+         * the check's controller list names it) */
+        static const uint8_t pnp[] = {
+            0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x12, 0x00,
+            0x09, 0x02, 0x01, 0x09, 0x52, 0x50,
+            0x09, 0x02, 0x02, 0x09, 0x4B, 0x01,
+        };
+
+        memcpy(rec, pnp, sizeof(pnp));
+        r = sizeof(pnp);
         goto send;
     }
     if (s->conn == 1) {
