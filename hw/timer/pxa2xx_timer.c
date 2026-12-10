@@ -149,6 +149,21 @@ static inline int pxa2xx_timer_has_tm4(PXA2xxTimerInfo *s)
  * lost the OSMR1 tick after an image returned and slept until the watchdog
  * reset it).
  */
+/*
+ * Ticks until the counter next equals the match. The PXA27x compares as
+ * the counter steps, so a match equal to the count now is met only after
+ * the counter wraps, 2^32 ticks on (retropane-os C114, 2026-12-10: a
+ * periodic channel 5 whose count was set equal to its match was re-armed
+ * at the same instant forever, with icount the virtual clock never moved,
+ * and the emulator hung holding the big lock, its monitor unanswered).
+ */
+static uint64_t pxa2xx_ticks_to_match(uint32_t match, uint32_t now)
+{
+    uint32_t d = match - now;
+
+    return d ? d : (uint64_t)1 << 32;
+}
+
 static void pxa2xx_timer_update_one(void *opaque, uint64_t now_qemu, int i)
 {
     PXA2xxTimerInfo *s = (PXA2xxTimerInfo *) opaque;
@@ -157,7 +172,7 @@ static void pxa2xx_timer_update_one(void *opaque, uint64_t now_qemu, int i)
 
     now_vm = s->clock +
             muldiv64(now_qemu - s->lastload, s->freq, NANOSECONDS_PER_SECOND);
-    new_qemu = now_qemu + muldiv64((uint32_t) (s->timer[i].value - now_vm),
+    new_qemu = now_qemu + muldiv64(pxa2xx_ticks_to_match(s->timer[i].value, now_vm),
                     NANOSECONDS_PER_SECOND, s->freq);
     timer_mod(s->timer[i].qtimer, new_qemu);
 }
@@ -195,7 +210,7 @@ static void pxa2xx_timer_update4(void *opaque, uint64_t now_qemu, int n)
                     s->tm4[counter].lastload,
                     s->tm4[counter].freq, NANOSECONDS_PER_SECOND);
 
-    new_qemu = now_qemu + muldiv64((uint32_t) (s->tm4[n].tm.value - now_vm),
+    new_qemu = now_qemu + muldiv64(pxa2xx_ticks_to_match(s->tm4[n].tm.value, now_vm),
                     NANOSECONDS_PER_SECOND, s->tm4[counter].freq);
     timer_mod(s->tm4[n].tm.qtimer, new_qemu);
 }
