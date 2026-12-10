@@ -46,6 +46,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "chardev/char.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -115,6 +116,22 @@ struct Brf6150Chardev {
     bool streaming;
     uint32_t media_packets, media_frames, media_bad, media_bytes;
     uint32_t acl_packets, echoes;
+    /* HFP (retropane-os P-S5), the headset as the hands-free unit: RFCOMM's
+     * session and its channel's DLCI, the credits the host gave, our MSC
+     * sent, the AT script's step and the answer line read so far */
+    bool rf_open, rf_msc;
+    uint8_t rf_dlci;
+    unsigned rf_credits;
+    int hf_step;
+    char hf_line[128];
+    unsigned hf_n;
+    /* the voice link: up; the host's SCO packet being read (from its
+     * 0x03); what the headset heard and its microphone's phase and level */
+    bool sco_up;
+    uint8_t sco[3 + 255];
+    unsigned sco_n;
+    uint32_t sco_packets, sco_samples, mic_phase, mic_level;
+    uint64_t sco_sq;
 };
 
 /* The devices in range: address, class, clock offset, RSSI, when (ms
@@ -243,6 +260,7 @@ static void brf_status(Brf6150Chardev *s, uint16_t opcode)
  * loader" in test images).
  */
 #define CONN_HANDLE 0x0010
+#define SCO_HANDLE  0x0020
 #define ACL_LEN     339
 #define ACL_NUM     8
 #define DEV_PIECE   100
@@ -384,6 +402,21 @@ static void brf_drop(Brf6150Chardev *s)
                       s->media_packets, s->media_frames, s->media_bad,
                       s->media_bytes);
     }
+    if (s->sco_packets) {
+        qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the headset heard %u voice "
+                      "packets, %u samples, RMS %u\n", s->sco_packets,
+                      s->sco_samples, (unsigned)sqrt((double)s->sco_sq
+                                                     / s->sco_samples));
+    }
+    s->sco_up = false;
+    s->sco_n = 0;
+    s->sco_packets = s->sco_samples = s->mic_phase = s->mic_level = 0;
+    s->sco_sq = 0;
+    s->rf_open = s->rf_msc = false;
+    s->rf_dlci = 0;
+    s->rf_credits = 0;
+    s->hf_step = 0;
+    s->hf_n = 0;
     s->media_packets = s->media_frames = s->media_bad = s->media_bytes = 0;
     s->streaming = false;
     s->conn = -1;
@@ -526,6 +559,19 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
     if (n < 5 || p[0] != 0x06) {
         return;
     }
+    if (s->conn == 1 && n >= 10 && p[5] == 0x35 && p[7] == 0x19
+        && p[8] == 0x11 && p[9] == 0x1E) {
+        /* Handsfree: ((L2CAP), (RFCOMM, channel 1)) */
+        static const uint8_t hf[] = {
+            0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x1E,
+            0x09, 0x00, 0x04, 0x35, 0x0C, 0x35, 0x03, 0x19, 0x01, 0x00,
+            0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 0x01,
+        };
+
+        memcpy(rec, hf, sizeof(hf));
+        r = sizeof(hf);
+        goto send;
+    }
     if (s->conn == 1) {
         memcpy(rec, sink, sizeof(sink));
         r = sizeof(sink);
@@ -667,7 +713,8 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         a[3] = d[3];
         a[6] = a[7] = 0;
         if (i == 4 || (brf_le16(d) != 0x01 && brf_le16(d) != 0x11
-                       && brf_le16(d) != 0x13 && brf_le16(d) != 0x19)) {
+                       && brf_le16(d) != 0x13 && brf_le16(d) != 0x19
+                       && brf_le16(d) != 0x03)) {
             a[0] = a[1] = 0;
             a[4] = 0x02;        /* PSM not supported */
             a[5] = 0;
@@ -756,6 +803,211 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
     }
 }
 
+/* TS 07.10's FCS (CRC-8, x^8 + x^2 + x + 1 reflected). */
+static uint8_t brf_fcs(const uint8_t *p, unsigned n)
+{
+    uint8_t c = 0xFF;
+    int k;
+
+    while (n--) {
+        c ^= *p++;
+        for (k = 0; k < 8; k++) {
+            c = (c & 1) ? (c >> 1) ^ 0xE0 : c >> 1;
+        }
+    }
+    return 0xFF - c;
+}
+
+/* One RFCOMM frame to the host: `credits` > 0 adds a credit byte (UIH with
+ * P/F, the credit-based flow the host asked for). */
+static void brf_rf_send(Brf6150Chardev *s, BrfChan *c, uint8_t dlci,
+                        bool cr, uint8_t ctl, uint8_t credits,
+                        const uint8_t *info, unsigned n)
+{
+    uint8_t f[5 + 127];
+    unsigned at = 3;
+
+    if (n > 127) {
+        return;
+    }
+    f[0] = dlci << 2 | cr << 1 | 1;
+    f[1] = ctl | (credits ? 0x10 : 0);
+    f[2] = n << 1 | 1;
+    if (credits) {
+        f[at++] = credits;
+    }
+    memcpy(f + at, info, n);
+    at += n;
+    f[at] = brf_fcs(f, (ctl & 0xEF) == 0xEF ? 2 : 3);
+    brf_frame(s, c->theirs, f, at + 1);
+}
+
+/* The hands-free unit's AT commands, one sent after each answer's OK (or
+ * ERROR): the service level connection (HFP 1.7's minimum: no features,
+ * the indicators, event reporting on), then its speaker volume and its
+ * battery (the common extension, level 6 of 9). */
+static const char *const brf_hf_script[] = {
+    "AT+BRSF=0\r", "AT+CIND=?\r", "AT+CIND?\r", "AT+CMER=3,0,0,1\r",
+    "AT+VGS=9\r", "AT+IPHONEACCEV=1,1,6\r",
+};
+
+static void brf_hf_next(Brf6150Chardev *s, BrfChan *c)
+{
+    const char *l;
+
+    if (s->hf_step >= (int)ARRAY_SIZE(brf_hf_script) || !s->rf_credits) {
+        return;
+    }
+    l = brf_hf_script[s->hf_step++];
+    s->rf_credits--;
+    /* each line gives the host back the credit its answer will use */
+    brf_rf_send(s, c, s->rf_dlci, false, 0xEF, 1, (const uint8_t *)l,
+                strlen(l));
+}
+
+/* RFCOMM from the host (the audio gateway, the session's initiator). */
+static void brf_rfcomm(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
+                       unsigned n)
+{
+    uint8_t dlci, ctl;
+    unsigned len, hdr = 3, credit = 0;
+    const uint8_t *info;
+
+    if (n < 4 || !(p[2] & 1)) {
+        return;
+    }
+    dlci = p[0] >> 2;
+    ctl = p[1] & ~0x10;
+    len = p[2] >> 1;
+    if (ctl == 0xEF && (p[1] & 0x10) && dlci) {
+        credit = p[hdr];
+        hdr++;
+    }
+    if (hdr + len + 1 != n) {
+        return;
+    }
+    info = p + hdr;
+    switch (ctl) {
+    case 0x2F:                  /* SABM: the session, or the channel */
+        brf_rf_send(s, c, dlci, true, 0x73, 0, NULL, 0);
+        if (!dlci) {
+            s->rf_open = true;
+        } else if (dlci == s->rf_dlci) {
+            qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the hands-free channel "
+                          "open (DLCI %u)\n", dlci);
+            s->hf_step = 0;
+            s->hf_n = 0;
+            brf_hf_next(s, c);
+        }
+        return;
+    case 0x43:                  /* DISC */
+        brf_rf_send(s, c, dlci, true, 0x73, 0, NULL, 0);
+        return;
+    case 0xEF:
+        break;
+    default:
+        return;
+    }
+    if (dlci == 0) {
+        /* a multiplexer command: PN answered with 7 credits, MSC answered
+         * and ours sent */
+        unsigned ty, vl;
+
+        if (len < 2) {
+            return;
+        }
+        ty = info[0] & 0xFC;
+        vl = info[1] >> 1;
+        if (2 + vl > len) {
+            return;
+        }
+        if (ty == 0x80 && vl == 8 && (info[0] & 2)) {
+            uint8_t a[2 + 8];
+
+            s->rf_dlci = info[2] & 0x3F;
+            s->rf_credits = info[9] & 7;
+            a[0] = 0x81;
+            a[1] = 8 << 1 | 1;
+            a[2] = s->rf_dlci;
+            a[3] = 0xE0;
+            memcpy(a + 4, info + 4, 5);
+            a[9] = 7;
+            brf_rf_send(s, c, 0, true, 0xEF, 0, a, sizeof(a));
+        } else if (ty == 0xE0 && vl >= 2 && (info[0] & 2)) {
+            uint8_t a[4] = { 0xE1, 2 << 1 | 1, info[2], info[3] };
+
+            brf_rf_send(s, c, 0, true, 0xEF, 0, a, 4);
+            if (!s->rf_msc) {
+                s->rf_msc = true;
+                a[0] = 0xE3;
+                a[2] = s->rf_dlci << 2 | 3;
+                a[3] = 0x8D;
+                brf_rf_send(s, c, 0, false, 0xEF, 0, a, 4);
+            }
+        }
+        return;
+    }
+    if (dlci != s->rf_dlci) {
+        return;
+    }
+    s->rf_credits += credit;
+    /* the gateway's answers: a line ending in OK or ERROR moves the
+     * script on */
+    while (len--) {
+        char ch = *info++;
+
+        if (ch == '\n' || ch == '\r') {
+            s->hf_line[s->hf_n] = 0;
+            if (!strcmp(s->hf_line, "OK") || !strcmp(s->hf_line, "ERROR")) {
+                qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the gateway "
+                              "answered %s to step %d\n", s->hf_line,
+                              s->hf_step);
+                brf_hf_next(s, c);
+            }
+            s->hf_n = 0;
+        } else if (s->hf_n + 1 < sizeof(s->hf_line)) {
+            s->hf_line[s->hf_n++] = ch;
+        }
+    }
+}
+
+/* One voice packet from the host (after its 0x03): heard (its level kept),
+ * and answered by the microphone: a 440 Hz tone at twice the RMS of what
+ * was just heard, so the host's measured microphone level shows its own
+ * tone arrived at its level. */
+static void brf_voice(Brf6150Chardev *s)
+{
+    unsigned len = s->sco[2], i, k = len / 2;
+    uint64_t sq = 0;
+    uint8_t a[4 + 255];
+
+    if (!s->sco_up || (brf_le16(s->sco) & 0x0FFF) != SCO_HANDLE || len & 1) {
+        return;
+    }
+    for (i = 0; i < k; i++) {
+        int16_t v = (int16_t)brf_le16(s->sco + 3 + 2 * i);
+
+        sq += (int64_t)v * v;
+    }
+    s->sco_sq += sq;
+    s->sco_samples += k;
+    s->sco_packets++;
+    s->mic_level = k ? 2 * (uint32_t)sqrt((double)sq / k) : 0;
+    a[0] = 0x03;
+    a[1] = SCO_HANDLE & 0xFF;
+    a[2] = SCO_HANDLE >> 8;
+    a[3] = len;
+    for (i = 0; i < k; i++) {
+        double ph = 2.0 * M_PI * (double)s->mic_phase / 8000.0;
+        int16_t v = (int16_t)(MIN(s->mic_level, 32767u) * sin(ph));
+
+        s->mic_phase = (s->mic_phase + 440) % 8000;
+        a[4 + 2 * i] = (uint16_t)v & 0xFF;
+        a[5 + 2 * i] = (uint16_t)v >> 8;
+    }
+    brf_queue(s, a, 4 + len);
+}
+
 static void brf_l2cap(Brf6150Chardev *s, uint16_t cid, const uint8_t *p,
                       unsigned n)
 {
@@ -779,6 +1031,8 @@ static void brf_l2cap(Brf6150Chardev *s, uint16_t cid, const uint8_t *p,
     }
     if (c->psm == 0x01) {
         brf_sdp(s, c, p, n);
+    } else if (c->psm == 0x03) {
+        brf_rfcomm(s, c, p, n);
     } else if (c->psm == 0x19) {
         /* the first AVDTP channel signals, the second carries media */
         if (c == brf_chan_psm(s, 0x19)) {
@@ -958,8 +1212,52 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         brf_event(s, 0x08, e, 4);
         brf_next_chan(s);
         return true;
+    case 0x0428:                /* Setup Synchronous Connection (eSCO) */
+    case 0x0407:                /* Add SCO Connection */
+        brf_status(s, opcode);
+        if (s->conn != 1 || !s->enc || n < 2
+            || (brf_le16(d) & 0x0FFF) != CONN_HANDLE) {
+            e[0] = 0x0C;        /* Command Disallowed */
+        } else {
+            e[0] = 0;
+            s->sco_up = true;
+        }
+        e[1] = SCO_HANDLE & 0xFF;
+        e[2] = SCO_HANDLE >> 8;
+        memcpy(e + 3, brf_devices[1].addr, 6);
+        if (opcode == 0x0428) {
+            /* eSCO, 7.5 ms apart, 2 slots to retransmit, 60 bytes each
+             * way, CVSD */
+            e[9] = 2;
+            e[10] = 12;
+            e[11] = 2;
+            e[12] = 60;
+            e[13] = 0;
+            e[14] = 60;
+            e[15] = 0;
+            e[16] = 2;
+            brf_event(s, 0x2C, e, 17);
+        } else {
+            e[9] = 0;
+            e[10] = 0;
+            brf_event(s, 0x03, e, 11);
+        }
+        qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the voice link %s (%s)\n",
+                      e[0] ? "refused" : "made",
+                      opcode == 0x0428 ? "eSCO" : "SCO");
+        return true;
     case 0x0406:                /* Disconnect */
         brf_status(s, opcode);
+        if (n >= 2 && (brf_le16(d) & 0x0FFF) == SCO_HANDLE) {
+            /* the voice link alone: the ACL link stays */
+            e[0] = 0;
+            e[1] = SCO_HANDLE & 0xFF;
+            e[2] = SCO_HANDLE >> 8;
+            e[3] = 0x16;
+            brf_event(s, 0x05, e, 4);
+            s->sco_up = false;
+            return true;
+        }
         if (s->conn >= 0) {
             qemu_log_mask(LOG_UNIMP, "x51v-brf6150: disconnected (%u ACL "
                           "packets from the host, %u echoes)\n",
@@ -1133,7 +1431,8 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
     for (i = 0; i < len; i++) {
         uint8_t b = buf[i];
 
-        if (s->cmd_n == 0 && s->acl_n == 0 && b >= 0x30 && b <= 0x33) {
+        if (s->cmd_n == 0 && s->acl_n == 0 && s->sco_n == 0 && b >= 0x30
+            && b <= 0x33) {
             if (b == 0x31 && s->ll_going) {
                 /* asleep only with nothing left to send (a radio never
                  * sleeps mid-packet); else it stays awake, and the
@@ -1175,6 +1474,21 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
         /* a command or data after the radio's 0x30: the sleep is off */
         s->ll_going = false;
         brf_busy(s);
+        if (s->sco_n || (s->cmd_n == 0 && s->acl_n == 0 && b == 0x03)) {
+            /* a voice packet: its type byte dropped, then handle, length
+             * and samples */
+            if (s->sco_n == 0) {
+                s->sco_n = 1;
+                continue;
+            }
+            s->sco[s->sco_n - 1] = b;
+            s->sco_n++;
+            if (s->sco_n >= 4 && s->sco_n == 4u + s->sco[2]) {
+                brf_voice(s);
+                s->sco_n = 0;
+            }
+            continue;
+        }
         if (s->acl_n || (s->cmd_n == 0 && b == 0x02)) {
             if (s->acl_n < sizeof(s->acl)) {
                 s->acl[s->acl_n++] = b;
