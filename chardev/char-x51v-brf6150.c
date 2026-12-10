@@ -985,8 +985,22 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
 
         if (s->cmd_n == 0 && s->acl_n == 0 && b >= 0x30 && b <= 0x33) {
             if (b == 0x31 && s->ll_going) {
+                /* asleep only with nothing left to send (a radio never
+                 * sleeps mid-packet); else it stays awake, and the
+                 * host's next wake is answered */
                 s->ll_going = false;
-                s->ll_asleep = true;
+                if (s->out_n == 0) {
+                    s->ll_asleep = true;
+                } else {
+                    brf_busy(s);
+                }
+            } else if (b == 0x32 && !s->ll_asleep) {
+                /* a wake while awake (the host took the sleep, the radio
+                 * didn't): answered all the same */
+                uint8_t a = 0x33;
+
+                brf_queue(s, &a, 1);
+                brf_busy(s);
             } else if (b == 0x33 && s->ll_waking) {
                 /* the host answered the radio's wake: send what waits */
                 s->ll_waking = false;
@@ -1008,6 +1022,8 @@ static int brf_write(Chardev *chr, const uint8_t *buf, int len)
             s->ll_lost++;
             continue;
         }
+        /* a command or data after the radio's 0x30: the sleep is off */
+        s->ll_going = false;
         brf_busy(s);
         if (s->acl_n || (s->cmd_n == 0 && b == 0x02)) {
             if (s->acl_n < sizeof(s->acl)) {
