@@ -67,30 +67,6 @@ static int pxa2xx_timer4_freq[8] = {
     [5 ... 7] = 0,
 };
 
-/*
- * OS timer channels that don't count on a real PXA270, as measured on the
- * Dell Axim X51v (retropane-os rp-noise run 3, 2026-10-15, docs/hw/
- * entropy.md): channel 5 counts the 32.768 kHz clock only with OMCR5 bit 6
- * set (0xC1 counted; 0x81, 0x01, 0x82 and 0x84 never did, whichever of
- * OSCR5/OMCR5 was written first), and channels 6 and 8 don't count with
- * 0x81 (runs 3 and 4). The rule behind it isn't understood, so only what
- * was found is modelled: channel 5 without bit 6, and 0x81 on channels 6
- * and 8. Channel 11 with 0x81 counted in run 3 and not in run 4, so it is
- * left counting; untested channels and values count as before.
- */
-static bool pxa27x_timer4_stopped(int tm, uint32_t control)
-{
-    switch (tm + 4) {
-    case 5:
-        return !(control & (1 << 6));
-    case 6:
-    case 8:
-        return control == 0x81;
-    default:
-        return false;
-    }
-}
-
 #define TYPE_PXA2XX_TIMER "pxa2xx-timer"
 OBJECT_DECLARE_SIMPLE_TYPE(PXA2xxTimerInfo, PXA2XX_TIMER)
 
@@ -110,6 +86,7 @@ typedef struct {
     uint64_t lastload;
     uint32_t freq;
     uint32_t control;
+    bool started;   /* an OSCRx write since the last OMCRx write */
 } PXA2xxTimer4;
 
 struct PXA2xxTimerInfo {
@@ -131,6 +108,46 @@ struct PXA2xxTimerInfo {
     qemu_irq irq4;
     PXA2xxTimer4 tm4[8];
 };
+
+/*
+ * OMCRx bit 6 (P) on the PXA27x as the Dell Axim X51v shows it
+ * (retropane-os R651/R684, 2026-12-11, docs/hw/entropy.md): without P a
+ * channel's count stops when it reaches its match; with P it counts on.
+ * Upstream read P only as "re-arm the match" (pxa2xx_timer_tick4 below,
+ * kept) and let the count run on either way. This explains October's
+ * "0x81 never counts" (rp-noise runs 1-4: the match register's reset value
+ * 0 equal to the count written, so stopped at once) and December's 0x81
+ * runs counting to whatever match the previous run left. And a channel
+ * starts at an OSCRx write made after its OMCRx write: with the count
+ * written first and the mode after, 0x81 never counted (noise card log,
+ * 2026-12-11 06:15: "counter first: count 0 -> 0", "mode first: 0 -> 10"),
+ * so an OMCRx write holds the count until the next OSCRx write. Whether a
+ * later OSMRx write restarts a stopped channel is untested on the device;
+ * here it does.
+ */
+static uint32_t pxa27x_timer4_count(PXA2xxTimer4 *t, uint64_t ticks)
+{
+    uint32_t to_match = t->tm.value - (uint32_t)t->clock;
+
+    if (t->control & (1 << 6)) {
+        return t->clock + ticks;
+    }
+    return ticks >= to_match ? t->tm.value : t->clock + ticks;
+}
+
+/* An OMCRx write: the count as it stands, held until the next OSCRx write. */
+static void pxa27x_timer4_hold(PXA2xxTimerInfo *s, int tm)
+{
+    PXA2xxTimer4 *t = &s->tm4[tm];
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (t->freq && t->started) {
+        t->clock = pxa27x_timer4_count(t,
+            muldiv64(now - t->lastload, t->freq, NANOSECONDS_PER_SECOND));
+    }
+    t->lastload = now;
+    t->started = false;
+}
 
 #define PXA2XX_TIMER_HAVE_TM4	0
 
@@ -201,7 +218,7 @@ static void pxa2xx_timer_update4(void *opaque, uint64_t now_qemu, int n)
     else
         counter = counters[n];
 
-    if (!s->tm4[counter].freq) {
+    if (!s->tm4[counter].freq || !s->tm4[counter].started) {
         timer_del(s->tm4[n].tm.qtimer);
         return;
     }
@@ -279,12 +296,12 @@ static uint64_t pxa2xx_timer_read(void *opaque, hwaddr offset,
                 s->snapshot = s->tm4[tm - 1].clock;
         }
 
-        if (!s->tm4[tm].freq)
+        if (!s->tm4[tm].freq || !s->tm4[tm].started)
             return s->tm4[tm].clock;
-        return s->tm4[tm].clock +
+        return pxa27x_timer4_count(&s->tm4[tm],
             muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
                      s->tm4[tm].lastload, s->tm4[tm].freq,
-                     NANOSECONDS_PER_SECOND);
+                     NANOSECONDS_PER_SECOND));
     case OIER:
         return s->irq_enabled;
     case OSSR:	/* Status register */
@@ -388,6 +405,7 @@ static void pxa2xx_timer_write(void *opaque, hwaddr offset,
         s->tm4[tm].oldclock = s->tm4[tm].clock;
         s->tm4[tm].lastload = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->tm4[tm].clock = value;
+        s->tm4[tm].started = true;
         pxa2xx_timer_update4(s, s->tm4[tm].lastload, tm);
         break;
     case OIER:
@@ -414,12 +432,10 @@ static void pxa2xx_timer_write(void *opaque, hwaddr offset,
     case OMCR4:
         if (!pxa2xx_timer_has_tm4(s))
             goto badreg;
+        pxa27x_timer4_hold(s, tm);
         s->tm4[tm].control = value & 0x0ff;
         /* XXX Stop if running (shouldn't happen) */
-        if (pxa27x_timer4_stopped(tm, s->tm4[tm].control)) {
-            s->tm4[tm].freq = 0;
-            pxa2xx_timer_update4(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), tm);
-        } else if ((value & (1 << 7)) || tm == 0)
+        if ((value & (1 << 7)) || tm == 0)
             s->tm4[tm].freq = pxa2xx_timer4_freq[value & 7];
         else {
             s->tm4[tm].freq = 0;
@@ -435,12 +451,10 @@ static void pxa2xx_timer_write(void *opaque, hwaddr offset,
     case OMCR8:  tm += 4;
         if (!pxa2xx_timer_has_tm4(s))
             goto badreg;
+        pxa27x_timer4_hold(s, tm);
         s->tm4[tm].control = value & 0x3ff;
         /* XXX Stop if running (shouldn't happen) */
-        if (pxa27x_timer4_stopped(tm, s->tm4[tm].control)) {
-            s->tm4[tm].freq = 0;
-            pxa2xx_timer_update4(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), tm);
-        } else if ((value & (1 << 7)) || !(tm & 1))
+        if ((value & (1 << 7)) || !(tm & 1))
             s->tm4[tm].freq =
                     pxa2xx_timer4_freq[(value & (1 << 8)) ?  0 : (value & 7)];
         else {
