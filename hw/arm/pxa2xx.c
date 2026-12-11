@@ -2332,6 +2332,65 @@ static void pxa2xx_reset(void *opaque, int line, int level)
 }
 
 /* Initialise a PXA270 integrated chip (ARM based core).  */
+
+/*
+ * The BTUART's DMA request (retropane-os M7a): QEMU's 16550 keeps only
+ * IER's low four bits, so the PXA27x's own IER bits (6 UUE, 7 DMAE) are
+ * kept here, in a four-byte window over IER, and DMAE drives the transmit
+ * DMA request (DRCMR5). QEMU's serial sends each byte as it is written,
+ * so the transmit FIFO always has room: the request is DMAE itself (on
+ * the X51v it drops while the FIFO is above half, RTS/CTS holding it).
+ * The receive request is not modelled (docs/hw/emulator.md).
+ */
+typedef struct PXA2xxUartDma {
+    MemoryRegion mr;
+    SerialMM *smm;
+    qemu_irq tx_rq;
+    uint8_t ier;
+} PXA2xxUartDma;
+
+static uint64_t pxa2xx_uart_ier_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PXA2xxUartDma *d = opaque;
+    uint64_t v = 0;
+    memory_region_dispatch_read(&d->smm->serial.io, 4, &v, size_memop(size),
+                                MEMTXATTRS_UNSPECIFIED);
+    if (!(d->smm->serial.lcr & 0x80)) {
+        v = (v & 0x3f) | (d->ier & 0xc0);
+    }
+    return v;
+}
+
+static void pxa2xx_uart_ier_write(void *opaque, hwaddr addr, uint64_t v,
+                                  unsigned size)
+{
+    PXA2xxUartDma *d = opaque;
+    if (!(d->smm->serial.lcr & 0x80)) {
+        d->ier = v;
+        qemu_set_irq(d->tx_rq, (v & 0x80) != 0);
+    }
+    memory_region_dispatch_write(&d->smm->serial.io, 4, v, size_memop(size),
+                                 MEMTXATTRS_UNSPECIFIED);
+}
+
+static const MemoryRegionOps pxa2xx_uart_ier_ops = {
+    .read = pxa2xx_uart_ier_read,
+    .write = pxa2xx_uart_ier_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void pxa2xx_uart_dma(MemoryRegion *sysmem, SerialMM *smm, hwaddr base,
+                            qemu_irq tx_rq)
+{
+    PXA2xxUartDma *d = g_new0(PXA2xxUartDma, 1);
+    d->smm = smm;
+    d->tx_rq = tx_rq;
+    memory_region_init_io(&d->mr, NULL, &pxa2xx_uart_ier_ops, d,
+                          "pxa2xx-uart-ier", 4);
+    memory_region_add_subregion_overlap(sysmem, base + 4, &d->mr, 1);
+}
+
 PXA2xxState *pxa270_init(unsigned int sdram_size, const char *cpu_type)
 {
     MemoryRegion *address_space = get_system_memory();
@@ -2393,10 +2452,15 @@ PXA2xxState *pxa270_init(unsigned int sdram_size, const char *cpu_type)
 
     for (i = 0; pxa270_serial[i].io_base; i++) {
         if (serial_hd(i)) {
-            serial_mm_init(address_space, pxa270_serial[i].io_base, 2,
+            SerialMM *smm = serial_mm_init(address_space,
+                           pxa270_serial[i].io_base, 2,
                            qdev_get_gpio_in(s->pic, pxa270_serial[i].irqn),
                            14857000 / 16, serial_hd(i),
                            DEVICE_NATIVE_ENDIAN);
+            if (pxa270_serial[i].io_base == 0x40200000) {
+                pxa2xx_uart_dma(address_space, smm, 0x40200000,
+                                qdev_get_gpio_in(s->dma, PXA2XX_TX_RQ_BTUART));
+            }
         } else {
             break;
         }
