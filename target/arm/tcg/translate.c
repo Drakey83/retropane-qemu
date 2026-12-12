@@ -5003,6 +5003,17 @@ static bool op_store_rr(DisasContext *s, arg_ldst_rr *a,
     return true;
 }
 
+/*
+ * The first word of an LDRD or STRD: on XScale (the PXA27x) a doubleword
+ * access at an address not a multiple of 8 takes an alignment data abort
+ * (retropane-os kit os-0019: a stack 4 off its 8-byte alignment faulted
+ * every app on the X51v and none here). Other cores keep 4.
+ */
+static MemOp ldrd_first_op(DisasContext *s)
+{
+    return MO_UL | (arm_dc_feature(s, ARM_FEATURE_XSCALE) ? MO_ALIGN_8 : MO_ALIGN);
+}
+
 static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
 {
     int mem_idx = get_mem_index(s);
@@ -5018,7 +5029,7 @@ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
     addr = op_addr_rr_pre(s, a);
 
     tmp = tcg_temp_new_i32();
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+    gen_aa32_ld_i32(s, tmp, addr, mem_idx, ldrd_first_op(s));
     store_reg(s, a->rt, tmp);
 
     tcg_gen_addi_i32(addr, addr, 4);
@@ -5047,7 +5058,7 @@ static bool trans_STRD_rr(DisasContext *s, arg_ldst_rr *a)
     addr = op_addr_rr_pre(s, a);
 
     tmp = load_reg(s, a->rt);
-    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+    gen_aa32_st_i32(s, tmp, addr, mem_idx, ldrd_first_op(s));
 
     tcg_gen_addi_i32(addr, addr, 4);
 
@@ -5158,7 +5169,7 @@ static bool op_ldrd_ri(DisasContext *s, arg_ldst_ri *a, int rt2)
     addr = op_addr_ri_pre(s, a);
 
     tmp = tcg_temp_new_i32();
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+    gen_aa32_ld_i32(s, tmp, addr, mem_idx, ldrd_first_op(s));
     store_reg(s, a->rt, tmp);
 
     tcg_gen_addi_i32(addr, addr, 4);
@@ -5197,7 +5208,7 @@ static bool op_strd_ri(DisasContext *s, arg_ldst_ri *a, int rt2)
     addr = op_addr_ri_pre(s, a);
 
     tmp = load_reg(s, a->rt);
-    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+    gen_aa32_st_i32(s, tmp, addr, mem_idx, ldrd_first_op(s));
 
     tcg_gen_addi_i32(addr, addr, 4);
 
