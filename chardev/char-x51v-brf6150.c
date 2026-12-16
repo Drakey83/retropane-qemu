@@ -64,7 +64,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(Brf6150Chardev, CHARDEV_X51V_BRF6150)
 typedef struct {
     uint16_t psm, ours, theirs;
     bool up, conf_in, conf_out;
+    bool media;                 /* AVDTP's second channel */
 } BrfChan;
+
+/* One connection: its device (-1 none) and handle, encrypted, the key
+ * kept, the frame put back together, the device's channels and signalling
+ * id, its script (-1 not started). Device 1 (the headset) has the second,
+ * every other device the first. */
+typedef struct {
+    int conn;
+    uint16_t handle;
+    bool incoming, enc, keyed, boot;
+    uint8_t key[16];
+    uint8_t frame[1024];
+    unsigned frame_n;
+    BrfChan ch[4];
+    uint8_t sig_id;
+    int script;
+} BrfLink;
 
 struct Brf6150Chardev {
     Chardev parent;
@@ -95,30 +112,39 @@ struct Brf6150Chardev {
     bool pad;
     /* device 0 is a bonded keyboard (the chardev's id "btbond"), or a
      * bonded controller ("btpadbond"), that pages the host once page scan
-     * is on; this connection came from it */
-    bool bond, incoming;
+     * is on */
+    bool bond;
+    /* a bonded controller and a bonded headset at once ("bthspad",
+     * retropane-os R804, R812): the headset calls the host as soon as page
+     * scan is on, as the Astro A50 does when switched on (os-0038), though
+     * the host may be calling it; the controller 6 s later. The headset
+     * opens its own AVDTP channel and refuses the host's. */
+    bool two;
+    /* the host's page of the headset waits for the headset's own call */
+    bool crossed, called;
+    QEMUTimer *hpage;
+    /* AVRCP with absolute volume ("bthspad", "bthsvol"): the headset opens
+     * its channel once the sound starts, keeps 16 levels of its own, and
+     * answers a set with the one it took */
+    bool rc;
+    uint8_t rc_watch, rc_level;
+    bool rc_watched;
+    uint32_t rc_sets;
     /* pages the headset has let pass unanswered since the emulator started
      * (it misses the first, as the Astro A50 did: retropane-os
      * bta2dp-0023, found by inquiry, then page timeout 0x04) */
     unsigned head_missed;
     QEMUTimer *page;
-    /* the connection: its device (-1 none), encrypted, the key kept */
-    int conn;
-    bool enc, keyed, boot;
-    uint8_t key[16];
-    /* the host's ACL packet being read (from its 0x02), the frame put
-     * back together, the device's channels and signalling id */
+    /* the connections, and the one the event in hand is about */
+    BrfLink link[2], *l;
+    /* the host's ACL packet being read (from its 0x02) */
     uint8_t acl[5 + 1024];
     unsigned acl_n;
-    uint8_t frame[1024];
-    unsigned frame_n;
-    BrfChan ch[4];
-    uint8_t sig_id;
-    /* the device's script (-1 not started), its timer; counts */
-    int script;
+    /* the first device's script's timer; counts */
     QEMUTimer *play;
     /* A2DP: streaming, and what the headset heard */
     bool streaming;
+    bool opened;                /* AVDTP's open taken: media may come */
     uint32_t media_packets, media_frames, media_bad, media_bytes;
     uint32_t acl_packets, echoes;
     /* HFP (retropane-os P-S5), the headset as the hands-free unit: RFCOMM's
@@ -337,6 +363,32 @@ static void brf_event(Brf6150Chardev *s, uint8_t code, const uint8_t *p,
     brf_queue(s, e, 3 + n);
 }
 
+/* The connection of `handle` taken in hand; false when none has it. */
+static bool brf_by_handle(Brf6150Chardev *s, uint16_t handle)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if (s->link[i].conn >= 0 && s->link[i].handle == (handle & 0x0FFF)) {
+            s->l = &s->link[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The connection `addr`'s device has, or would have, taken in hand: its
+ * number, 3 for no device here. */
+static int brf_by_addr(Brf6150Chardev *s, const uint8_t *addr)
+{
+    int k;
+
+    for (k = 0; k < 3 && memcmp(addr, brf_devices[k].addr, 6); k++) {
+    }
+    s->l = &s->link[k == 1];
+    return k;
+}
+
 /* One L2CAP frame from the device, in ACL pieces. */
 static void brf_frame(Brf6150Chardev *s, uint16_t cid, const uint8_t *p,
                       unsigned n)
@@ -354,7 +406,7 @@ static void brf_frame(Brf6150Chardev *s, uint16_t cid, const uint8_t *p,
     memcpy(f + 4, p, n);
     while (off < total) {
         unsigned k = MIN(DEV_PIECE, total - off);
-        uint16_t hf = CONN_HANDLE | ((off == 0 ? 2 : 1) << 12);
+        uint16_t hf = s->l->handle | ((off == 0 ? 2 : 1) << 12);
         uint8_t a[5 + DEV_PIECE];
 
         a[0] = 0x02;
@@ -389,8 +441,8 @@ static BrfChan *brf_chan(Brf6150Chardev *s, uint16_t ours)
     int i;
 
     for (i = 0; i < 4; i++) {
-        if (s->ch[i].up && s->ch[i].ours == ours) {
-            return &s->ch[i];
+        if (s->l->ch[i].up && s->l->ch[i].ours == ours) {
+            return &s->l->ch[i];
         }
     }
     return NULL;
@@ -401,8 +453,8 @@ static BrfChan *brf_chan_psm(Brf6150Chardev *s, uint16_t psm)
     int i;
 
     for (i = 0; i < 4; i++) {
-        if (s->ch[i].up && s->ch[i].psm == psm) {
-            return &s->ch[i];
+        if (s->l->ch[i].up && s->l->ch[i].psm == psm) {
+            return &s->l->ch[i];
         }
     }
     return NULL;
@@ -410,6 +462,12 @@ static BrfChan *brf_chan_psm(Brf6150Chardev *s, uint16_t psm)
 
 static void brf_drop(Brf6150Chardev *s)
 {
+    if (s->l == &s->link[0]) {
+        timer_del(s->play);
+        goto link;
+    }
+    s->rc_watched = false;
+    s->opened = false;
     if (s->media_packets) {
         qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the headset heard %u media "
                       "packets, %u SBC frames (%u bad), %u bytes\n",
@@ -433,14 +491,26 @@ static void brf_drop(Brf6150Chardev *s)
     s->hf_n = 0;
     s->media_packets = s->media_frames = s->media_bad = s->media_bytes = 0;
     s->streaming = false;
-    s->conn = -1;
-    s->incoming = false;
-    s->enc = false;
-    s->boot = false;
-    s->script = -1;
-    s->frame_n = 0;
-    memset(s->ch, 0, sizeof(s->ch));
-    timer_del(s->play);
+link:
+    s->l->conn = -1;
+    s->l->incoming = false;
+    s->l->enc = false;
+    s->l->boot = false;
+    s->l->script = -1;
+    s->l->frame_n = 0;
+    memset(s->l->ch, 0, sizeof(s->l->ch));
+}
+
+/* A link made with device `k`, its handle the first free one. */
+static void brf_join(Brf6150Chardev *s, int k, bool incoming)
+{
+    BrfLink *other = &s->link[s->l == &s->link[0]];
+
+    brf_drop(s);
+    s->l->conn = k;
+    s->l->incoming = incoming;
+    s->l->handle = CONN_HANDLE + (other->conn >= 0
+                                  && other->handle == CONN_HANDLE);
 }
 
 /* The bonded keyboard opens `psm` (an L2CAP Connection Request). */
@@ -450,12 +520,12 @@ static void brf_open_chan(Brf6150Chardev *s, uint16_t psm)
     BrfChan *c;
     int i;
 
-    for (i = 0; i < 4 && s->ch[i].up; i++) {
+    for (i = 0; i < 4 && s->l->ch[i].up; i++) {
     }
     if (i == 4) {
         return;
     }
-    c = &s->ch[i];
+    c = &s->l->ch[i];
     memset(c, 0, sizeof(*c));
     c->up = true;
     c->psm = psm;
@@ -464,7 +534,7 @@ static void brf_open_chan(Brf6150Chardev *s, uint16_t psm)
     a[1] = psm >> 8;
     a[2] = c->ours & 0xFF;
     a[3] = c->ours >> 8;
-    brf_sig(s, 0x02, ++s->sig_id, a, 4);
+    brf_sig(s, 0x02, ++s->l->sig_id, a, 4);
 }
 
 /* A reconnecting keyboard: the control channel first, the interrupt
@@ -473,7 +543,15 @@ static void brf_next_chan(Brf6150Chardev *s)
 {
     BrfChan *c = brf_chan_psm(s, 0x11);
 
-    if (!s->incoming || !s->enc) {
+    if (!s->l->incoming || !s->l->enc) {
+        return;
+    }
+    if (s->l->conn == 1) {
+        /* the headset opens AVDTP's signalling itself, and says nothing on
+         * it: the host is to begin */
+        if (!brf_chan_psm(s, 0x19)) {
+            brf_open_chan(s, 0x19);
+        }
         return;
     }
     if (!c) {
@@ -489,7 +567,8 @@ static void brf_page(void *opaque)
     Brf6150Chardev *s = opaque;
     uint8_t e[10];
 
-    if (!s->bond || s->conn >= 0 || s->held) {
+    s->l = &s->link[0];
+    if (!s->bond || s->l->conn >= 0 || s->held) {
         return;
     }
     memcpy(e, brf_devices[0].addr, 6);
@@ -502,33 +581,53 @@ static void brf_page(void *opaque)
     brf_event(s, 0x04, e, 10);
 }
 
+/* The bonded headset calls the host. */
+static void brf_hpage(void *opaque)
+{
+    Brf6150Chardev *s = opaque;
+    uint8_t e[10];
+
+    if (s->link[1].conn >= 0 || s->held) {
+        return;
+    }
+    s->called = true;
+    memcpy(e, brf_devices[1].addr, 6);
+    e[6] = brf_class(s, 1) & 0xFF;
+    e[7] = (brf_class(s, 1) >> 8) & 0xFF;
+    e[8] = brf_class(s, 1) >> 16;
+    e[9] = 1;                   /* ACL */
+    qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the bonded headset calls the "
+                  "host%s\n", s->crossed ? ", which is calling it" : "");
+    brf_event(s, 0x04, e, 10);
+}
+
 /* Both HID channels open (and a keyboard switched to boot): the script. */
 static void brf_ready(Brf6150Chardev *s)
 {
     BrfChan *c = brf_chan_psm(s, 0x11), *i = brf_chan_psm(s, 0x13);
 
-    if (s->script >= 0 || !c || !i || !c->conf_in || !c->conf_out
-        || !i->conf_in || !i->conf_out || (!s->pad && !s->boot)) {
+    if (s->l->script >= 0 || !c || !i || !c->conf_in || !c->conf_out
+        || !i->conf_in || !i->conf_out || (!s->pad && !s->l->boot)) {
         return;
     }
-    s->script = 0;
+    s->l->script = 0;
     timer_mod(s->play, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 300000000LL);
 }
 
 static void brf_play(void *opaque)
 {
     Brf6150Chardev *s = opaque;
-    BrfChan *i = brf_chan_psm(s, 0x13);
+    BrfChan *i = (s->l = &s->link[0], brf_chan_psm(s, 0x13));
     uint8_t r[1 + 8];
     int n = s->bond ? BOND_REPORTS
         : s->pad ? ARRAY_SIZE(brf_pad_script) : ARRAY_SIZE(brf_kb_script);
 
-    if (!i || s->script < 0 || s->script >= n) {
+    if (!i || s->l->script < 0 || s->l->script >= n) {
         return;
     }
     r[0] = 0xA1;
     if (s->bond && !s->pad) {
-        int k = s->script;
+        int k = s->l->script;
 
         memset(r + 1, 0, 8);
         if (k == 0) {
@@ -540,7 +639,7 @@ static void brf_play(void *opaque)
         }
         brf_frame(s, i->theirs, r, 9);
     } else if (s->pad && s->bond) {
-        int k = s->script;
+        int k = s->l->script;
 
         /* report 1, the stick centred, no button held */
         r[1] = 1;
@@ -555,14 +654,14 @@ static void brf_play(void *opaque)
         }
         brf_frame(s, i->theirs, r, 6);
     } else if (s->pad) {
-        memcpy(r + 1, brf_pad_script[s->script], 5);
+        memcpy(r + 1, brf_pad_script[s->l->script], 5);
         brf_frame(s, i->theirs, r, 6);
     } else {
-        memcpy(r + 1, brf_kb_script[s->script], 8);
+        memcpy(r + 1, brf_kb_script[s->l->script], 8);
         brf_frame(s, i->theirs, r, 9);
     }
-    s->script++;
-    if (s->script < n) {
+    s->l->script++;
+    if (s->l->script < n) {
         timer_mod(s->play, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
                   + 150000000LL);
     }
@@ -590,7 +689,7 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
     if (n < 5 || p[0] != 0x06) {
         return;
     }
-    if (s->conn == 1 && s->hsp && n >= 10 && p[5] == 0x35 && p[7] == 0x19
+    if (s->l->conn == 1 && s->hsp && n >= 10 && p[5] == 0x35 && p[7] == 0x19
         && p[8] == 0x11 && p[9] == 0x1E) {
         /* an HSP-only headset: no Handsfree record, an empty list */
         rsp[0] = 0x07;
@@ -606,7 +705,7 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
         brf_frame(s, c->theirs, rsp, 10);
         return;
     }
-    if (s->conn == 1 && n >= 10 && p[5] == 0x35 && p[7] == 0x19
+    if (s->l->conn == 1 && n >= 10 && p[5] == 0x35 && p[7] == 0x19
         && p[8] == 0x11 && (p[9] == 0x1E || p[9] == 0x08)) {
         /* Handsfree: ((L2CAP), (RFCOMM, channel 1)) */
         static const uint8_t hf[] = {
@@ -634,7 +733,7 @@ static void brf_sdp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
         r = sizeof(pnp);
         goto send;
     }
-    if (s->conn == 1) {
+    if (s->l->conn == 1) {
         memcpy(rec, sink, sizeof(sink));
         r = sizeof(sink);
         goto send;
@@ -701,6 +800,9 @@ static void brf_avdtp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
         memcpy(a + 2, caps, sizeof(caps));
         k = 2 + sizeof(caps);
         break;
+    case 0x06:                  /* open */
+        s->opened = true;
+        break;
     case 0x07:                  /* start */
         s->streaming = true;
         break;
@@ -708,11 +810,75 @@ static void brf_avdtp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
     case 0x09:                  /* suspend */
     case 0x0A:                  /* abort */
         s->streaming = false;
+        s->opened &= a[1] == 0x09;
         break;
     }
     qemu_log_mask(LOG_UNIMP, "x51v-brf6150: AVDTP signal 0x%02x accepted\n",
                   a[1]);
     brf_frame(s, c->theirs, a, k);
+    if (a[1] == 0x07 && s->rc && !brf_chan_psm(s, 0x17)) {
+        brf_open_chan(s, 0x17);
+    }
+}
+
+/* An AVRCP answer: a vendor-dependent PDU of BT SIG's. */
+static void brf_rc_send(Brf6150Chardev *s, BrfChan *c, uint8_t label,
+                        uint8_t type, uint8_t pdu, const uint8_t *d,
+                        unsigned n)
+{
+    uint8_t a[13 + 8] = { label << 4 | 2, 0x11, 0x0E, type, 0x48, 0x00,
+                          0x00, 0x19, 0x58, pdu, 0, 0, n };
+
+    memcpy(a + 13, d, n);
+    brf_frame(s, c->theirs, a, 13 + n);
+}
+
+/* AVRCP from the host (the controller of the volume): the events asked,
+ * the volume watched, and sets, each taken as the headset's own nearest
+ * level below (the A50 took 64 as 56, os-0038) and then reported. */
+static void brf_avrcp(Brf6150Chardev *s, BrfChan *c, const uint8_t *p,
+                      unsigned n)
+{
+    uint8_t label = p[0] >> 4, d[3];
+
+    if (n < 14 || (p[0] & 0x0E) != 0 || p[5] != 0x00) {
+        return;                 /* only single-packet vendor commands */
+    }
+    switch (p[9]) {
+    case 0x10:                  /* the events it has: the volume */
+        d[0] = 3;
+        d[1] = 1;
+        d[2] = 0x0D;
+        brf_rc_send(s, c, label, 0x0C, p[9], d, 3);
+        break;
+    case 0x31:                  /* told of the next change */
+        if (p[13] != 0x0D) {
+            break;
+        }
+        s->rc_watch = label;
+        s->rc_watched = true;
+        d[0] = 0x0D;
+        d[1] = s->rc_level;
+        brf_rc_send(s, c, label, 0x0F, p[9], d, 2);
+        break;
+    case 0x50: {                /* Set Absolute Volume */
+        uint8_t v = p[13] & 0x7F, was = s->rc_level;
+
+        s->rc_level = v ? (v - 1) / 8 * 8 : 0;
+        s->rc_sets++;
+        qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the headset's volume set to "
+                      "%u, taken as %u (%u sets)\n", v, s->rc_level,
+                      s->rc_sets);
+        brf_rc_send(s, c, label, 0x09, p[9], &s->rc_level, 1);
+        if (s->rc_watched && s->rc_level != was) {
+            s->rc_watched = false;
+            d[0] = 0x0D;
+            d[1] = s->rc_level;
+            brf_rc_send(s, c, s->rc_watch, 0x0D, 0x31, d, 2);
+        }
+        break;
+    }
+    }
 }
 
 /* A media packet: RTP's 12 bytes, SBC's header (its frame count), then
@@ -769,11 +935,23 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         if (n < 4) {
             return;
         }
-        for (i = 0; i < 4 && s->ch[i].up; i++) {
+        for (i = 0; i < 4 && s->l->ch[i].up; i++) {
         }
         a[2] = d[2];
         a[3] = d[3];
         a[6] = a[7] = 0;
+        c = brf_chan_psm(s, 0x19);
+        if (s->two && s->l->conn == 1 && brf_le16(d) == 0x19 && c
+            && !s->opened) {
+            /* its own signalling channel leads: the host's refused */
+            qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the headset refuses the "
+                          "host's AVDTP channel beside its own\n");
+            a[0] = a[1] = 0;
+            a[4] = 0x04;        /* no resources */
+            a[5] = 0;
+            brf_sig(s, 0x03, id, a, 8);
+            return;
+        }
         if (i == 4 || (brf_le16(d) != 0x01 && brf_le16(d) != 0x11
                        && brf_le16(d) != 0x13 && brf_le16(d) != 0x19
                        && brf_le16(d) != 0x03)) {
@@ -783,8 +961,9 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
             brf_sig(s, 0x03, id, a, 8);
             return;
         }
-        c = &s->ch[i];
+        c = &s->l->ch[i];
         memset(c, 0, sizeof(*c));
+        c->media = brf_le16(d) == 0x19 && brf_chan_psm(s, 0x19);
         c->up = true;
         c->psm = brf_le16(d);
         c->ours = 0x0040 + i;
@@ -796,7 +975,7 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         a[0] = c->theirs & 0xFF;
         a[1] = c->theirs >> 8;
         a[2] = a[3] = 0;
-        brf_sig(s, 0x04, ++s->sig_id, a, 4);
+        brf_sig(s, 0x04, ++s->l->sig_id, a, 4);
         break;
     case 0x03:                  /* connection response (to the device) */
         if (n < 8 || !(c = brf_chan(s, brf_le16(d + 2)))) {
@@ -815,7 +994,7 @@ static void brf_signal(Brf6150Chardev *s, uint8_t code, uint8_t id,
         a[0] = c->theirs & 0xFF;
         a[1] = c->theirs >> 8;
         a[2] = a[3] = 0;
-        brf_sig(s, 0x04, ++s->sig_id, a, 4);
+        brf_sig(s, 0x04, ++s->l->sig_id, a, 4);
         break;
     case 0x04:                  /* configuration request */
         if (n < 4 || !(c = brf_chan(s, brf_le16(d)))) {
@@ -1098,7 +1277,7 @@ static void brf_l2cap(Brf6150Chardev *s, uint16_t cid, const uint8_t *p,
         }
         return;
     }
-    if (!s->enc || !(c = brf_chan(s, cid))) {
+    if (!s->l->enc || !(c = brf_chan(s, cid))) {
         return;
     }
     if (c->psm == 0x01) {
@@ -1107,15 +1286,17 @@ static void brf_l2cap(Brf6150Chardev *s, uint16_t cid, const uint8_t *p,
         brf_rfcomm(s, c, p, n);
     } else if (c->psm == 0x19) {
         /* the first AVDTP channel signals, the second carries media */
-        if (c == brf_chan_psm(s, 0x19)) {
+        if (!c->media) {
             brf_avdtp(s, c, p, n);
         } else {
             brf_media(s, p, n);
         }
+    } else if (c->psm == 0x17) {
+        brf_avrcp(s, c, p, n);
     } else if (c->psm == 0x11 && n >= 1 && p[0] >> 4 == 0x7) {
         uint8_t hs = 0x00;      /* HANDSHAKE: successful */
 
-        s->boot = !(p[0] & 1);
+        s->l->boot = !(p[0] & 1);
         brf_frame(s, c->theirs, &hs, 1);
         brf_ready(s);
     }
@@ -1126,28 +1307,28 @@ static void brf_acl(Brf6150Chardev *s)
 {
     uint16_t hf = brf_le16(s->acl + 1);
     unsigned pb = (hf >> 12) & 3, n = brf_le16(s->acl + 3);
-    uint8_t done[] = { 0x01, CONN_HANDLE & 0xFF, CONN_HANDLE >> 8, 1, 0 };
+    uint8_t done[] = { 0x01, hf & 0xFF, (hf >> 8) & 0x0F, 1, 0 };
 
     s->acl_packets++;
     brf_event(s, 0x13, done, sizeof(done));
-    if (s->conn < 0 || (hf & 0x0FFF) != CONN_HANDLE) {
+    if (!brf_by_handle(s, hf)) {
         return;
     }
     if (pb == 2 || pb == 0) {
-        s->frame_n = 0;
+        s->l->frame_n = 0;
     }
-    if (s->frame_n + n > sizeof(s->frame)) {
-        s->frame_n = 0;
+    if (s->l->frame_n + n > sizeof(s->l->frame)) {
+        s->l->frame_n = 0;
         return;
     }
-    memcpy(s->frame + s->frame_n, s->acl + 5, n);
-    s->frame_n += n;
-    if (s->frame_n >= 4) {
-        unsigned want = 4 + brf_le16(s->frame);
+    memcpy(s->l->frame + s->l->frame_n, s->acl + 5, n);
+    s->l->frame_n += n;
+    if (s->l->frame_n >= 4) {
+        unsigned want = 4 + brf_le16(s->l->frame);
 
-        if (s->frame_n >= want) {
-            brf_l2cap(s, brf_le16(s->frame + 2), s->frame + 4, want - 4);
-            s->frame_n = 0;
+        if (s->l->frame_n >= want) {
+            brf_l2cap(s, brf_le16(s->l->frame + 2), s->l->frame + 4, want - 4);
+            s->l->frame_n = 0;
         }
     }
 }
@@ -1174,85 +1355,111 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         if (n < 6) {
             return true;
         }
-        for (k = 0; k < 3 && memcmp(d, brf_devices[k].addr, 6); k++) {
+        k = brf_by_addr(s, d);
+        if (s->two && k == 1 && s->l->conn < 0 && !s->called) {
+            /* the headset is about to call the host itself: this page's
+             * answer comes after that (Connection Already Exists) */
+            s->crossed = true;
+            return true;
         }
-        e[0] = (k <= 1 && s->conn < 0) ? 0x00 : 0x04;
-        if (k == 1 && e[0] == 0 && s->head_missed < 1) {
+        e[0] = (k <= 1 && s->l->conn < 0) ? 0x00 : 0x04;
+        if (k == 1 && e[0] == 0 && s->head_missed < 1 && !s->two) {
             /* the headset misses its first page: the host must page again */
             s->head_missed++;
             e[0] = 0x04;
             qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the headset misses "
                           "this page (page timeout)\n");
         }
-        e[1] = CONN_HANDLE & 0xFF;
-        e[2] = CONN_HANDLE >> 8;
+        if (e[0] == 0) {
+            brf_join(s, k, false);
+        } else if (s->l->conn >= 0) {
+            e[0] = 0x0B;        /* connected already */
+        }
+        e[1] = s->l->handle & 0xFF;
+        e[2] = s->l->handle >> 8;
         memcpy(e + 3, d, 6);
         e[9] = 1;
         e[10] = 0;
-        if (e[0] == 0) {
-            brf_drop(s);
-            s->conn = k;
-        }
         brf_event(s, 0x03, e, 11);
         return true;
     case 0x0409:                /* Accept Connection Request */
     case 0x040A:                /* Reject Connection Request */
         brf_status(s, opcode);
-        if (n < 6 || !s->bond || s->conn >= 0
-            || memcmp(d, brf_devices[0].addr, 6)) {
+        if (n < 6) {
+            return true;
+        }
+        k = brf_by_addr(s, d);
+        if (!(k == 0 ? s->bond : k == 1 && s->two) || s->l->conn >= 0) {
             return true;
         }
         e[0] = opcode == 0x0409 ? 0x00 : (n >= 7 ? d[6] : 0x0F);
-        e[1] = CONN_HANDLE & 0xFF;
-        e[2] = CONN_HANDLE >> 8;
+        if (e[0] == 0) {
+            brf_join(s, k, true);
+        }
+        e[1] = s->l->handle & 0xFF;
+        e[2] = s->l->handle >> 8;
         memcpy(e + 3, d, 6);
         e[9] = 1;
         e[10] = 0;
-        if (e[0] == 0) {
-            brf_drop(s);
-            s->conn = 0;
-            s->incoming = true;
-        }
         qemu_log_mask(LOG_UNIMP, "x51v-brf6150: the host %s the bonded "
-                      "keyboard\n", e[0] == 0 ? "accepted" : "rejected");
+                      "%s\n", e[0] == 0 ? "accepted" : "rejected",
+                      k ? "headset" : s->pad ? "controller" : "keyboard");
         brf_event(s, 0x03, e, 11);
+        if (k == 1 && s->crossed) {
+            s->crossed = false;
+            e[0] = 0x0B;
+            brf_event(s, 0x03, e, 11);
+        }
         return true;
     case 0x0C1A:                /* Write Scan Enable */
         brf_complete(s, opcode, NULL, 0);
-        if (s->bond && n >= 1 && (d[0] & 0x02) && s->conn < 0) {
+        if (s->bond && n >= 1 && (d[0] & 0x02) && s->link[0].conn < 0) {
             timer_mod(s->page, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
-                      + 500000000LL);
+                      + (s->two ? 6000000000LL : 500000000LL));
+        }
+        if (s->two && n >= 1 && (d[0] & 0x02) && s->link[1].conn < 0) {
+            timer_mod(s->hpage, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                      + 1000000000LL);
         }
         return true;
     case 0x0411:                /* Authentication Requested */
         brf_status(s, opcode);
-        if (s->conn >= 0) {
-            brf_event(s, 0x17, brf_devices[s->conn].addr, 6);
+        if (n >= 2 && brf_by_handle(s, brf_le16(d))) {
+            brf_event(s, 0x17, brf_devices[s->l->conn].addr, 6);
         }
         return true;
     case 0x040B:                /* Link Key Request Reply */
+        if (n >= 6) {
+            brf_by_addr(s, d);
+        }
         brf_complete(s, opcode, d, 6);
-        e[0] = (s->keyed && n >= 22 && !memcmp(d + 6, s->key, 16)) ? 0 : 0x06;
-        e[1] = CONN_HANDLE & 0xFF;
-        e[2] = CONN_HANDLE >> 8;
+        e[0] = (s->l->keyed && n >= 22 && !memcmp(d + 6, s->l->key, 16)) ? 0 : 0x06;
+        e[1] = s->l->handle & 0xFF;
+        e[2] = s->l->handle >> 8;
         brf_event(s, 0x06, e, 3);
         return true;
     case 0x040C:                /* Link Key Request Negative Reply */
+        if (n >= 6) {
+            brf_by_addr(s, d);
+        }
         brf_complete(s, opcode, d, 6);
-        if (s->conn >= 0) {
-            brf_event(s, 0x16, brf_devices[s->conn].addr, 6);
+        if (s->l->conn >= 0) {
+            brf_event(s, 0x16, brf_devices[s->l->conn].addr, 6);
         }
         return true;
     case 0x040D: {              /* PIN Code Request Reply */
         bool ok = false;
         unsigned len = n >= 7 ? d[6] : 0, i;
 
+        if (n >= 6) {
+            brf_by_addr(s, d);
+        }
         brf_complete(s, opcode, d, 6);
-        if (s->pad) {
+        if (s->pad && s->l->conn != 1) {
             /* a generic controller's fixed PIN: 1234, not 0000 (a host
              * must try the common ones in turn) */
             ok = len == 4 && n >= 23 && !memcmp(d + 7, "1234", 4);
-        } else if (s->conn == 1) {
+        } else if (s->l->conn == 1) {
             ok = len == 4 && n >= 23 && !memcmp(d + 7, "0000", 4);
         } else if (len == 16 && n >= 23) {
             ok = true;
@@ -1262,44 +1469,51 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
         }
         if (ok) {
             for (i = 0; i < 16; i++) {
-                s->key[i] = 0xA5 ^ (i * 29) ^ d[7 + (i % len)];
+                s->l->key[i] = 0xA5 ^ (i * 29) ^ d[7 + (i % len)];
             }
-            s->keyed = true;
-            memcpy(e, brf_devices[s->conn].addr, 6);
-            memcpy(e + 6, s->key, 16);
+            s->l->keyed = true;
+            memcpy(e, brf_devices[s->l->conn].addr, 6);
+            memcpy(e + 6, s->l->key, 16);
             e[22] = 0;          /* a combination key */
             brf_event(s, 0x18, e, 23);
         }
         qemu_log_mask(LOG_UNIMP, "x51v-brf6150: PIN of %u digits %s\n",
                       len, ok ? "taken" : "refused");
         e[0] = ok ? 0 : 0x05;
-        e[1] = CONN_HANDLE & 0xFF;
-        e[2] = CONN_HANDLE >> 8;
+        e[1] = s->l->handle & 0xFF;
+        e[2] = s->l->handle >> 8;
         brf_event(s, 0x06, e, 3);
         return true;
     }
     case 0x040E:                /* PIN Code Request Negative Reply */
+        if (n >= 6) {
+            brf_by_addr(s, d);
+        }
         brf_complete(s, opcode, d, 6);
         e[0] = 0x05;
-        e[1] = CONN_HANDLE & 0xFF;
-        e[2] = CONN_HANDLE >> 8;
+        e[1] = s->l->handle & 0xFF;
+        e[2] = s->l->handle >> 8;
         brf_event(s, 0x06, e, 3);
         return true;
     case 0x0413:                /* Set Connection Encryption */
         brf_status(s, opcode);
-        s->enc = s->keyed && n >= 3 && d[2] == 1;
-        e[0] = s->enc ? 0 : 0x05;
-        e[1] = CONN_HANDLE & 0xFF;
-        e[2] = CONN_HANDLE >> 8;
-        e[3] = s->enc;
+        if (n < 2 || !brf_by_handle(s, brf_le16(d))) {
+            return true;
+        }
+        s->l->enc = s->l->keyed && n >= 3 && d[2] == 1;
+        e[0] = s->l->enc ? 0 : 0x05;
+        e[1] = s->l->handle & 0xFF;
+        e[2] = s->l->handle >> 8;
+        e[3] = s->l->enc;
         brf_event(s, 0x08, e, 4);
         brf_next_chan(s);
         return true;
     case 0x0428:                /* Setup Synchronous Connection (eSCO) */
     case 0x0407:                /* Add SCO Connection */
         brf_status(s, opcode);
-        if (s->conn != 1 || !s->enc || n < 2
-            || (brf_le16(d) & 0x0FFF) != CONN_HANDLE) {
+        s->l = &s->link[1];
+        if (s->l->conn != 1 || !s->l->enc || n < 2
+            || (brf_le16(d) & 0x0FFF) != s->l->handle) {
             e[0] = 0x0C;        /* Command Disallowed */
         } else {
             e[0] = 0;
@@ -1341,13 +1555,13 @@ static bool brf_link_command(Brf6150Chardev *s, uint16_t opcode)
             s->sco_up = false;
             return true;
         }
-        if (s->conn >= 0) {
+        if (n >= 2 && brf_by_handle(s, brf_le16(d))) {
             qemu_log_mask(LOG_UNIMP, "x51v-brf6150: disconnected (%u ACL "
                           "packets from the host, %u echoes)\n",
                           s->acl_packets, s->echoes);
             e[0] = 0;
-            e[1] = CONN_HANDLE & 0xFF;
-            e[2] = CONN_HANDLE >> 8;
+            e[1] = s->l->handle & 0xFF;
+            e[2] = s->l->handle >> 8;
             e[3] = 0x16;
             brf_event(s, 0x05, e, 4);
             brf_drop(s);
@@ -1628,11 +1842,19 @@ void x51v_brf6150_reset_line(bool running)
         s->name_of = -1;
         s->ll_waking = false;
         s->acl_n = 0;
-        /* the keyboard's own key outlives the radio's reset */
-        s->keyed = s->bond;
-        brf_drop(s);
+        /* the bonded devices' own keys outlive the radio's reset */
+        s->link[0].keyed = s->bond;
+        s->link[1].keyed = s->two;
+        s->crossed = s->called = false;
+        for (s->l = &s->link[1]; ; s->l = &s->link[0]) {
+            brf_drop(s);
+            if (s->l == &s->link[0]) {
+                break;
+            }
+        }
         timer_del(s->later);
         timer_del(s->page);
+        timer_del(s->hpage);
         timer_del(s->idle);
     } else if (!s->line) {
         s->held = false;
@@ -1659,15 +1881,28 @@ static void brf_open(Chardev *chr, ChardevBackend *backend,
     s->inq_next = 4;
     s->name_of = -1;
     s->pad = chr->label && (!strcmp(chr->label, "btpad")
-                            || !strcmp(chr->label, "btpadbond"));
+                            || !strcmp(chr->label, "btpadbond")
+                            || !strcmp(chr->label, "bthspad"));
+    s->two = chr->label && !strcmp(chr->label, "bthspad");
+    s->rc = s->two || (chr->label && !strcmp(chr->label, "bthsvol"));
+    s->rc_level = 64;
     s->hsp = chr->label && !strcmp(chr->label, "bthsp");
     s->bond = chr->label && (!strcmp(chr->label, "btbond")
-                             || !strcmp(chr->label, "btpadbond"));
+                             || !strcmp(chr->label, "btpadbond")
+                             || s->two);
+    s->hpage = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_hpage, s);
     s->page = timer_new_ns(QEMU_CLOCK_VIRTUAL, brf_page, s);
     if (s->bond) {
-        memcpy(s->key, BRF_BOND_KEY, 16);
-        s->keyed = true;
+        memcpy(s->link[0].key, BRF_BOND_KEY, 16);
+        s->link[0].keyed = true;
     }
+    if (s->two) {
+        memcpy(s->link[1].key, BRF_BOND_KEY, 16);
+        s->link[1].keyed = true;
+    }
+    s->l = &s->link[1];
+    brf_drop(s);
+    s->l = &s->link[0];
     brf_drop(s);
     *be_opened = true;
 }
@@ -1693,6 +1928,9 @@ static void brf_finalize(Object *obj)
     }
     if (s->page) {
         timer_free(s->page);
+    }
+    if (s->hpage) {
+        timer_free(s->hpage);
     }
 }
 
