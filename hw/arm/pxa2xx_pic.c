@@ -53,6 +53,7 @@ struct PXA2xxPICState {
     uint32_t int_pending[2];
     uint32_t is_fiq[2];
     uint32_t int_idle;
+    uint32_t sleep_wake; /* asleep until one of these is pending; 0: awake */
     uint32_t priority[PXA2XX_PIC_SRCS];
 };
 
@@ -61,6 +62,14 @@ static void pxa2xx_pic_update(void *opaque)
     uint32_t mask[2];
     PXA2xxPICState *s = (PXA2xxPICState *) opaque;
     CPUState *cpu = CPU(s->cpu);
+
+    if (s->sleep_wake) {
+        if (!(s->int_pending[0] & s->sleep_wake)) {
+            return;
+        }
+        s->sleep_wake = 0;
+        cpu_interrupt(cpu, CPU_INTERRUPT_EXITTB);
+    }
 
     if (cpu->halted) {
         mask[0] = s->int_pending[0] & (s->int_enabled[0] | s->int_idle);
@@ -100,6 +109,18 @@ static void pxa2xx_pic_set_irq(void *opaque, int irq, int level)
         s->int_pending[int_set] &= ~(1 << irq);
 
     pxa2xx_pic_update(opaque);
+}
+
+void pxa2xx_pic_sleep(DeviceState *dev, uint32_t wake)
+{
+    PXA2xxPICState *s = PXA2XX_PIC(dev);
+
+    /* The controller loses its masks and levels with the core's power. */
+    memset(s->int_enabled, 0, sizeof(s->int_enabled));
+    memset(s->is_fiq, 0, sizeof(s->is_fiq));
+    pxa2xx_pic_update(s);
+    s->sleep_wake = wake;
+    pxa2xx_pic_update(s);
 }
 
 static inline uint32_t pxa2xx_pic_highest(PXA2xxPICState *s) {
@@ -282,6 +303,7 @@ static void pxa2xx_pic_reset_hold(Object *obj, ResetType type)
     s->int_enabled[1] = 0;
     s->is_fiq[0] = 0;
     s->is_fiq[1] = 0;
+    s->sleep_wake = 0;
 }
 
 DeviceState *pxa2xx_pic_init(hwaddr base, ARMCPU *cpu)

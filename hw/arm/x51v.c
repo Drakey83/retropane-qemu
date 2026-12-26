@@ -50,11 +50,12 @@
 #define X51V_GPIO_SD_DETECT 12  /* card detect (low = card in) */
 #define X51V_GPIO_SD_WP     27  /* write protect (high = locked) */
 #define X51V_GPIO_POWER     0   /* power button (low at rest) */
+#define X51V_GPIO_HOLD      52  /* hold switch (low = on; high at rest in every log) */
 #define X51V_GPIO_CF_DETECT 13  /* CF card detect (low = card in) */
 #define X51V_GPIO_CF_READY  84  /* CF slot powered (high) */
 #define X51V_GPIO_WIFI_RESET 89 /* ACX100 reset (high = held, low = running) */
 #define X51V_GPIO_HP_DETECT 83  /* headphone jack: high = in, with audio powered */
-#define X51V_GPIO_AUDIO_ON  96  /* reads 1 whenever audio is powered */
+#define X51V_GPIO_AUDIO_ON  96  /* reads 1 whenever audio is powered, but 0 with a headset's microphone at rest */
 #define X51V_GPIO_I2C_GATE  82  /* the codec's I2C gate (high for each transfer: Dell's wavedev.dll) */
 #define X51V_GPIO_2700G_IRQ 85  /* 2700G interrupt (low = asserted, likely) */
 #define X51V_WM8750_ADDR    0x1a /* codec on the I2C bus (Dell's wavedev.dll writes 0x1a) */
@@ -192,6 +193,7 @@ typedef struct X51vAudio {
     PXA2xxI2SState *i2s;
     qemu_irq jack_line, on_line;
     bool powered, gate, jack_in, vmid_ready;
+    bool mic, cord;             /* a microphone on the plug, its button down */
     QEMUTimer *vmid_timer;
 } X51vAudio;
 
@@ -200,7 +202,8 @@ static void x51v_audio_update(X51vAudio *a)
     i2c_slave_set_address(a->codec, a->powered && a->gate ? X51V_WM8750_ADDR
                                                           : X51V_I2C_NOBODY);
     qemu_set_irq(a->jack_line, a->powered && a->vmid_ready && a->jack_in);
-    qemu_set_irq(a->on_line, a->powered);
+    qemu_set_irq(a->on_line, a->powered &&
+                 !(a->jack_in && a->mic && !a->cord));
     /* Power and VMID decide whether the codec takes samples. */
     if (a->i2s) {
         pxa2xx_i2s_codec_changed(a->i2s);
@@ -264,6 +267,32 @@ static void x51v_jack(void *opaque, int n, int level)
 
     a->jack_in = level;
     x51v_audio_update(a);
+}
+
+static void x51v_mic(void *opaque, int n, int level)
+{
+    X51vAudio *a = opaque;
+
+    a->mic = level;
+    x51v_audio_update(a);
+}
+
+static void x51v_cord(void *opaque, int n, int level)
+{
+    X51vAudio *a = opaque;
+
+    a->cord = level;
+    x51v_audio_update(a);
+}
+
+/* A switch tests move: `qom-set /machine/peripheral/<id> pressed true`. */
+static void x51v_switch(const char *id, qemu_irq line)
+{
+    DeviceState *sw = qdev_new("x51v-button");
+
+    qdev_set_id(sw, g_strdup(id), &error_fatal);
+    qdev_realize_and_unref(sw, NULL, &error_fatal);
+    qdev_connect_gpio_out(sw, 0, line);
 }
 
 static void x51v_cf_eject(void *opaque, int n, int level)
@@ -440,6 +469,15 @@ static void x51v_init(MachineState *machine)
                            &error_fatal);
     memory_region_add_subregion(get_system_memory(), X51V_CS0_BOOT, rom);
 
+    /* The built-in flash's registers, over the blank ROM (x51v-docg3.c). */
+    {
+        DeviceState *flash = qdev_new("x51v-docg3");
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(flash), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(flash), 0,
+                                X51V_CS0_BOOT + 0x0800, 1);
+    }
+
     /*
      * Intel 2700G on CS3: 16 MiB local memory at the window base, registers at
      * +0x3FE0000. The rest of the window is unmodelled and logged.
@@ -513,12 +551,26 @@ static void x51v_init(MachineState *machine)
     qdev_realize_and_unref(power, NULL, &error_fatal);
     qdev_connect_gpio_out(power, 0, qdev_get_gpio_in(mpu->gpio, X51V_GPIO_POWER));
 
+    /* The hold switch ("hold", low = on) and the battery's latch ("latch",
+     * CPLD 0x04 bit 8 set = open): retropane-os docs/hw/keypad.md. */
+    {
+        qemu_irq hold = qdev_get_gpio_in(mpu->gpio, X51V_GPIO_HOLD);
+
+        qemu_irq_raise(hold);
+        x51v_switch("hold", qemu_irq_invert(hold));
+        x51v_switch("latch", qdev_get_gpio_in_named(cpld, "battery-latch", 0));
+    }
+
     /* SD slot switches: `-drive if=sd,readonly=on` reads as a locked card,
      * no card as detect high. */
     pxa2xx_mmci_handlers(mpu->mmc,
                          qdev_get_gpio_in(mpu->gpio, X51V_GPIO_SD_WP),
                          qemu_irq_invert(qdev_get_gpio_in(mpu->gpio,
                                                           X51V_GPIO_SD_DETECT)));
+    /* The same two lines moved by hand: "sdtab" set = locked, "sdout" set =
+     * the slot's switch says no card (the card itself still answers). */
+    x51v_switch("sdtab", qdev_get_gpio_in(mpu->gpio, X51V_GPIO_SD_WP));
+    x51v_switch("sdout", qdev_get_gpio_in(mpu->gpio, X51V_GPIO_SD_DETECT));
 
     /* CompactFlash slot, PC Card socket 1: `-drive if=ide,file=cf.img`
      * puts a CF card in it (QEMU's microdrive model: CIS, memory and I/O
@@ -613,6 +665,9 @@ static void x51v_init(MachineState *machine)
                                     qemu_allocate_irq(x51v_codec_power,
                                                       audio, 0));
         qdev_connect_gpio_out(jack, 0, qemu_allocate_irq(x51v_jack, audio, 0));
+        /* The plug is a headset's ("mic"), its button pressed ("cord"). */
+        x51v_switch("mic", qemu_allocate_irq(x51v_mic, audio, 0));
+        x51v_switch("cord", qemu_allocate_irq(x51v_cord, audio, 0));
         x51v_audio_update(audio);
         mpu->i2s->opaque = codec;
         mpu->i2s->codec_out = wm8750_dac_dat;

@@ -41,6 +41,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "qapi/visitor.h"
 #include "qom/object.h"
 
 #define TYPE_X51V_CPLD "x51v-cpld"
@@ -53,6 +54,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(X51vCpldState, X51V_CPLD)
 #define R_CTL18         0x18
 #define R_LCD_ID        0x1E
 #define LCD_ID_ENABLE   0x0008
+#define LATCH_OPEN      0x0100  /* 0x04 (read): set while the battery's latch is open */
 #define CF_ABSENT       0x0002  /* 0x04 (read): set while the CF slot is empty */
 #define CF_POWER_1      0x0002  /* 0x16 */
 #define CF_POWER_2      0x1000  /* 0x10 */
@@ -97,6 +99,7 @@ struct X51vCpldState {
     qemu_irq out[NOUTS];
     uint8_t panel_id;   /* 0 = 3.7" Sharp VGA (default), 2 = 3.7" Samsung VGA */
     bool cf_present;    /* "cf-present" input: a CF card is in (a level) */
+    bool latch_open;    /* "battery-latch" input: the battery's latch open */
     bool wifi_on;       /* start with the Wi-Fi power bits set */
     bool bt_on;         /* start with Bluetooth powered and out of reset */
 };
@@ -125,6 +128,31 @@ static void cpld_set_cf_present(void *opaque, int n, int level)
     X51V_CPLD(opaque)->cf_present = level;
 }
 
+static void cpld_set_latch(void *opaque, int n, int level)
+{
+    X51V_CPLD(opaque)->latch_open = level;
+}
+
+/* What was last written to a register, for tests (the lights, the slots'
+ * power): `qom-get /machine/peripheral/cpld latch-10`. */
+static void cpld_get_latched(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    uint16_t val = X51V_CPLD(obj)->regs[(uintptr_t)opaque];
+
+    visit_type_uint16(v, name, &val, errp);
+}
+
+static void cpld_init(Object *obj)
+{
+    for (uintptr_t i = 0; i < NREGS; i++) {
+        g_autofree char *name = g_strdup_printf("latch-%02x", (int)(i * 2));
+
+        object_property_add(obj, name, "uint16", cpld_get_latched, NULL,
+                            NULL, (void *)i);
+    }
+}
+
 static uint64_t cpld_read(void *opaque, hwaddr addr, unsigned size)
 {
     X51vCpldState *s = opaque;
@@ -132,6 +160,9 @@ static uint64_t cpld_read(void *opaque, hwaddr addr, unsigned size)
 
     if (addr == R_STATUS && !s->cf_present) {
         v |= CF_ABSENT;
+    }
+    if (addr == R_STATUS && s->latch_open) {
+        v |= LATCH_OPEN;
     }
     if (addr == R_LCD_ID && (s->regs[addr / 2] & LCD_ID_ENABLE)) {
         v = s->panel_id & 3;
@@ -189,6 +220,7 @@ static void cpld_realize(DeviceState *dev, Error **errp)
                           "x51v-cpld", NREGS * 2);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     qdev_init_gpio_in_named(dev, cpld_set_cf_present, "cf-present", 1);
+    qdev_init_gpio_in_named(dev, cpld_set_latch, "battery-latch", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_CF_POWER], "cf-power", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_CF_RESET], "cf-reset", 1);
     qdev_init_gpio_out_named(dev, &s->out[OUT_BACKLIGHT], "backlight", 1);
@@ -229,6 +261,7 @@ static const TypeInfo cpld_info = {
     .name = TYPE_X51V_CPLD,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(X51vCpldState),
+    .instance_init = cpld_init,
     .class_init = cpld_class_init,
 };
 

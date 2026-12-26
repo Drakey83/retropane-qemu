@@ -304,6 +304,61 @@ static void pxa2xx_clkcfg_write(CPUARMState *env, const ARMCPRegInfo *ri,
     s->core_khz = pxa2xx_core_khz(s);
 }
 
+/*
+ * The PXA270's sleep (PWRMODE 3) on the X51v, as Dell's kernel uses it
+ * (retropane-os docs/hw/clocks.md "Coming back from sleep"): the core and
+ * the peripherals lose their power, SDRAM keeps its contents, and a wake
+ * source in PWER starts the chip through its reset. Dell's bootloader then
+ * jumps to 0xA8200000 (likely, from the kernel's code; not yet seen on the
+ * device), which is what this does itself.
+ */
+#define X51V_RESUME 0xa8200000
+
+static void pxa27x_sleep(PXA2xxState *s)
+{
+    static const struct { hwaddr at; uint32_t v; } lost[] = {
+        { 0x40e0000c, 0 }, { 0x40e00010, 0 }, { 0x40e00014, 0 },
+        { 0x40e0010c, 0 },                                /* GPDR0-3 */
+        { 0x40e00030, 0 }, { 0x40e00034, 0 }, { 0x40e00038, 0 },
+        { 0x40e00130, 0 },                                /* GRER0-3 */
+        { 0x40e0003c, 0 }, { 0x40e00040, 0 }, { 0x40e00044, 0 },
+        { 0x40e0013c, 0 },                                /* GFER0-3 */
+        { 0x40e00054, 0 }, { 0x40e00058, 0 }, { 0x40e0005c, 0 },
+        { 0x40e00060, 0 }, { 0x40e00064, 0 }, { 0x40e00068, 0 },
+        { 0x40e0006c, 0 }, { 0x40e00070, 0 },             /* GAFR */
+        { 0x40a0001c, 0 },                                /* OIER */
+        { 0x40a00010, 0 },                                /* OSCR0 */
+    };
+    CPUState *cs = CPU(s->cpu);
+    uint32_t pwer = s->pm_regs[PWER >> 2];
+    uint32_t wake = 0;
+    int i;
+
+    /* What can wake it: the real-time clock's alarm (ICPR 31), GPIO0 (8),
+     * GPIO1 (9), the other pins (10). */
+    wake |= pwer & (1U << 31);
+    wake |= (pwer & 1) << 8;
+    wake |= (pwer & 2) << 8;
+    wake |= (pwer & 0xfffc) ? 1U << 10 : 0;
+
+    for (i = 0; i < ARRAY_SIZE(lost); i++) {
+        address_space_stl_le(&address_space_memory, lost[i].at, lost[i].v,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+    s->mm_regs[0x08 >> 2] = s->mm_regs[0x0c >> 2] = 0x7ff07ff0; /* MSC0-1 */
+    s->mm_regs[0x10 >> 2] = 0x7ff07ff0;                         /* MSC2 */
+    s->pm_regs[PSSR >> 2] |= 0x31; /* RDH, PH, SSS */
+    s->pm_regs[RCSR >> 2] |= 0x4;  /* SMR */
+
+    cpu_reset(cs);
+    s->cpu->env.regs[15] = X51V_RESUME;
+    arm_rebuild_hflags(&s->cpu->env);
+    pxa2xx_pic_sleep(s->pic, wake);
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
+    cpu_loop_exit(cs);
+}
+
 static void pxa2xx_pwrmode_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                  uint64_t value)
 {
@@ -336,6 +391,10 @@ static void pxa2xx_pwrmode_write(CPUARMState *env, const ARMCPRegInfo *ri,
         goto message;
 
     case 3:
+        if (arm_feature(env, ARM_FEATURE_IWMMXT) && s->pic &&
+            (s->cpu->midr & 0xff0) == 0x110) {
+            pxa27x_sleep(s);
+        }
         s->cpu->env.uncached_cpsr = ARM_CPU_MODE_SVC;
         s->cpu->env.daif = PSTATE_A | PSTATE_F | PSTATE_I;
         s->cpu->env.cp15.sctlr_ns = 0;
@@ -940,7 +999,7 @@ static inline void pxa2xx_rtc_alarm_update(PXA2xxRTCState *s,
 {
     if ((rtsr & (1 << 2)) && !(rtsr & (1 << 0)))
         timer_mod(s->rtc_hz, s->last_hz +
-                (((s->rtar - s->last_rcnr) * 1000 *
+                (((int64_t)(uint32_t)(s->rtar - s->last_rcnr) * 1000 *
                   ((s->rttr & 0xffff) + 1)) >> 15));
     else
         timer_del(s->rtc_hz);
@@ -1101,10 +1160,9 @@ static void pxa2xx_rtc_write(void *opaque, hwaddr addr,
         if ((s->rtsr ^ value) & (1 << 12))
             pxa2xx_rtc_swupdate(s);
 
-        if (((s->rtsr ^ value) & 0x4aac) | (value & ~0xdaac))
-            pxa2xx_rtc_alarm_update(s, value);
-
-        s->rtsr = (value & 0xdaac) | (s->rtsr & ~(value & ~0xdaac));
+        /* The enables as written; the status bits cleared by a 1. */
+        s->rtsr = (value & 0xdaac) | (s->rtsr & ~0xdaac & ~value);
+        pxa2xx_rtc_alarm_update(s, s->rtsr);
         pxa2xx_rtc_int_update(s);
         break;
 

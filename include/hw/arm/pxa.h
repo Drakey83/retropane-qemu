@@ -70,6 +70,8 @@
 
 /* pxa2xx_pic.c */
 DeviceState *pxa2xx_pic_init(hwaddr base, ARMCPU *cpu);
+/* The chip asleep: only a source in @wake (ICPR's bits) starts it again. */
+void pxa2xx_pic_sleep(DeviceState *dev, uint32_t wake);
 
 /* pxa2xx_gpio.c */
 DeviceState *pxa2xx_gpio_init(hwaddr base,
