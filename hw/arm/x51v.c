@@ -52,6 +52,9 @@
 #define X51V_GPIO_POWER     0   /* power button (low at rest) */
 #define X51V_GPIO_HOLD      52  /* hold switch (low = on; high at rest in every log) */
 #define X51V_GPIO_CF_DETECT 13  /* CF card detect (low = card in) */
+#define X51V_GPIO_DOCK_A    86  /* what is on the dock connector, with 87: */
+#define X51V_GPIO_DOCK_B    87  /* both high = nothing (3 of the X51v's 47 logs) */
+#define X51V_GPIO_IR_OFF    81  /* infrared part's shutdown (WM: output, 0) */
 #define X51V_GPIO_CF_READY  84  /* CF slot powered (high) */
 #define X51V_GPIO_WIFI_RESET 89 /* ACX100 reset (high = held, low = running) */
 #define X51V_GPIO_HP_DETECT 83  /* headphone jack: high = in, with audio powered */
@@ -558,6 +561,16 @@ static void x51v_init(MachineState *machine)
 
         qemu_irq_raise(hold);
         x51v_switch("hold", qemu_irq_invert(hold));
+        /* The dock connector: "dock87" set alone = a serial cradle,
+         * "dock86" alone = a snap-on keyboard, both = what 44 of the X51v's
+         * 47 saved logs read (Dell's name: a debug cable). Starts empty. */
+        qemu_irq dock_a = qdev_get_gpio_in(mpu->gpio, X51V_GPIO_DOCK_A);
+        qemu_irq dock_b = qdev_get_gpio_in(mpu->gpio, X51V_GPIO_DOCK_B);
+
+        qemu_irq_raise(dock_a);
+        qemu_irq_raise(dock_b);
+        x51v_switch("dock86", qemu_irq_invert(dock_a));
+        x51v_switch("dock87", qemu_irq_invert(dock_b));
         x51v_switch("latch", qdev_get_gpio_in_named(cpld, "battery-latch", 0));
     }
 
@@ -726,6 +739,10 @@ static void x51v_init(MachineState *machine)
                          MEMTXATTRS_UNSPECIFIED, NULL);   /* GPDR0 */
     address_space_stl_le(&address_space_memory, 0x40E00010, 1u << 6,
                          MEMTXATTRS_UNSPECIFIED, NULL);   /* GPDR1 */
+    /* GPDR2: the infrared part's shutdown, an output left at 0 (on). */
+    address_space_stl_le(&address_space_memory, 0x40E00014,
+                         1u << (X51V_GPIO_IR_OFF - 64),
+                         MEMTXATTRS_UNSPECIFIED, NULL);
 
     x51v_binfo.board_id = X51V_ARM_ID;
     arm_load_kernel(mpu->cpu, machine, &x51v_binfo);
